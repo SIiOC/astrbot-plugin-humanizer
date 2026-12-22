@@ -197,7 +197,7 @@ class TypedConfig:
         return self.get("send_discipline", key, default)
 
     def typing(self, key: str, default: Any = None) -> Any:
-        """读取「发送 · 延迟分段与防护」分组。"""
+        """读取「发送 · 延迟与防护」分组（v4.3.1 组名与 schema 对齐）。"""
         return self.get("typing", key, default)
 
     # main.py 中已有的私有辅助名保留为无 AstrBot 的兼容入口。

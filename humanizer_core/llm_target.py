@@ -204,22 +204,27 @@ async def resolve_rewrite_target(
                     )
                     return current_pid, None
             # 2) 前缀匹配：provider 实例 id 以 "hint/" 开头（如多个 mimo 实例）
+            # v4.3.1(FS1)：首个匹配实例无目标模型时继续试兄弟实例，
+            # 全部试完才回落——此前第一个不支持就直接回落，错失可用实例。
+            matched_any = False
             for prov in providers:
                 try:
                     pid = prov.meta().id
                 except Exception:
                     continue
                 if pid == provider_hint or pid.startswith(provider_hint + "/"):
+                    matched_any = True
                     if await provider_has_model(context, pid, model_name, model_cache):
                         return pid, model_name
-                    logger.warning(
-                        f"[Humanizer] 提供商 {provider_hint!r} 不支持模型 {model_name!r}，"
-                        "深度改写回落当前会话模型"
-                    )
-                    return current_pid, None
-            logger.warning(
-                f"[Humanizer] 未找到提供商 {provider_hint!r}，深度改写回落当前会话模型"
-            )
+            if matched_any:
+                logger.warning(
+                    f"[Humanizer] 提供商 {provider_hint!r} 的各实例均不支持模型 {model_name!r}，"
+                    "深度改写回落当前会话模型"
+                )
+            else:
+                logger.warning(
+                    f"[Humanizer] 未找到提供商 {provider_hint!r}，深度改写回落当前会话模型"
+                )
             return current_pid, None
 
     # 优先在当前 provider 内切换模型（同 provider 切换成本最低）

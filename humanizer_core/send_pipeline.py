@@ -17,7 +17,16 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
+# 既有导入行刻意保持「单名单行」形态：tests/test_dedupe_rewrite.py 与
+# tests/test_split_wiring.py 对这两行做字面断言，用于钉住「判定下沉、
+# 运行路径可达」。v4.3.9 新增的观测函数另起 import 行，不改动原契约。
+from humanizer_core.dedupe import explain_match
 from humanizer_core.dedupe import match_sent_text
+from humanizer_core.typing import (
+    explain_delay,
+    summarize_delay_samples,
+    typing_pause_plan,
+)
 from humanizer_core.typing import split_reply_bubbles
 
 _VOICE_KEY_PREFIX = "record:"
@@ -109,6 +118,42 @@ def split_plan(
     return list(bubbles)
 
 
+# ---------------------------------------------------------------------------
+# 发送链可观测性（v4.3.9 / R8-E O2）
+#
+# 背景：2026-12-10 live 日志实测 47 轮补零 / 0 轮生效。补足式延迟恒不生效
+# 不是代码错误，而是「自然链路耗时（中位 62.7s）远大于目标（中位 4.5s）」
+# 的必然结果——但补零路径只打 debug 日志，控制台与命令侧完全看不到。
+# 下面两个薄封装把 typing/dedupe 的纯观测函数统一到本模块的导入面上，
+# 控制台只需 import send_pipeline 一处即可展示「为什么没等」「为什么拦了」。
+# ---------------------------------------------------------------------------
+
+
+def delay_observability(samples) -> dict:
+    """打字延迟生效性的聚合诊断（转发 typing.summarize_delay_samples）。
+
+    Args:
+        samples: 可迭代的 ``(target, elapsed)`` 二元组或对应 dict。
+
+    Returns:
+        含 ``n`` / ``applied`` / ``zero`` / ``applied_ratio`` /
+        ``target_median`` / ``elapsed_median`` / ``diagnosis`` 等字段的 dict，
+        可直接序列化进控制台状态接口。
+    """
+    return summarize_delay_samples(samples)
+
+
+def match_observability(text: str, sent_texts, threshold: float) -> dict:
+    """复读拦截的判定解释（转发 dedupe.explain_match）。
+
+    Returns:
+        ``{"score": 相似度或 0.0, "hit": 是否拦截, "reason": 原因码}``。
+        ``hit`` 与 ``match_sent_text(...) > 0`` 完全等价（同一真源）。
+    """
+    score, reason = explain_match(text, sent_texts, threshold)
+    return {"score": score, "hit": bool(score), "reason": reason}
+
+
 def backfill_bubbles(bubbles: list, failed_at: Optional[int]) -> list:
     """某段发送失败时，回填待发链的未发段（失败段起，含失败段）。
 
@@ -129,7 +174,13 @@ def backfill_bubbles(bubbles: list, failed_at: Optional[int]) -> list:
 __all__ = [
     "backfill_bubbles",
     "dedupe_hit",
+    "delay_observability",
+    "explain_delay",
+    "explain_match",
+    "match_observability",
     "resolve_delay_bounds",
     "split_plan",
+    "summarize_delay_samples",
+    "typing_pause_plan",
     "voice_only_sent",
 ]

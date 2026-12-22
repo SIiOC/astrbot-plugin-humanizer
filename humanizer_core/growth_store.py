@@ -23,6 +23,24 @@ MAX_LINE_BYTES = 4 * 1024
 MAX_LOG_EVENTS = 1000000
 
 
+def _is_unsafe_link(path: Path) -> bool:
+    """v4.3.2（P3）：符号链接或 Windows junction 均视为不安全路径。
+
+    ``is_symlink()`` 对 Windows junction（``mklink /J``，reparse tag
+    0xA0000003）返回 False，旧防护因此可被 junction 绕过、把写入劫持到
+    外部目录。Python 3.12+ 提供 ``os.path.isjunction()``。
+    """
+    try:
+        if path.is_symlink():
+            return True
+        isjunction = getattr(os.path, "isjunction", None)
+        if callable(isjunction):
+            return bool(isjunction(path))
+    except OSError:
+        return True
+    return False
+
+
 def _log_signature(stat) -> tuple[int, ...]:
     return (stat.st_mtime_ns, stat.st_size, stat.st_ctime_ns, stat.st_dev, stat.st_ino)
 
@@ -85,7 +103,22 @@ class GrowthStore:
         growth = root / "growth"
         target = self.directory
         try:
-            if root.is_symlink() or growth.is_symlink() or target.is_symlink():
+            if (
+                _is_unsafe_link(root)
+                or _is_unsafe_link(growth)
+                or _is_unsafe_link(target)
+            ):
+                self._fail("unsafe_storage_path")
+                return False
+            # v4.3.2（P3）：真实路径必须仍在 root 之内——防 junction/链接把
+            # 写入劫持到外部目录（is_symlink 对 Windows junction 无效）。
+            try:
+                real_root = root.resolve()
+                real_target = target.resolve()
+            except OSError:
+                self._fail("storage_unavailable")
+                return False
+            if real_root != real_target and real_root not in real_target.parents:
                 self._fail("unsafe_storage_path")
                 return False
             # Verify fixed names are ordinary files, never links/special files;

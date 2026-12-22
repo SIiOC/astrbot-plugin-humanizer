@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import json
+import math
 import random
 import re
 from datetime import datetime, time, timedelta
@@ -428,19 +429,41 @@ def build_pout_directive(unanswered: int, silence_hours: int = 0) -> str:
     )
 
 
+def _finite_number(v) -> float | None:
+    """v4.3.1（A6）：状态解析的条目级数值清洗。
+
+    json.loads 默认接受 Infinity/NaN 字面量：NaN 会污染后续比较，
+    int(inf) 抛 OverflowError（不在原 except (TypeError, ValueError) 内，
+    破坏纯函数「不抛异常」契约并连累整份状态被丢弃）。非数值/bool/
+    非有限值一律返回 None，由调用方跳过该条目——单条坏值不再清空全表。
+    """
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    try:
+        f = float(v)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return f if math.isfinite(f) else None
+
+
 def parse_proactive_state(data) -> tuple[dict, dict, dict]:
     """解析主动聊天持久化状态文件内容（纯函数，供离线测试）。
 
     兼容两种格式：
     - v2（v2.2.0+）：{"v":2,"triggers":{umo:ts},...,"unanswered":{umo:int},
       "last_user_ts":{umo:ts}}——按字段读取，缺字段回空/默认。
-    - 旧扁平（≤v2.1.2）：{umo: ts}——视为 triggers，计数全 0、
-      last_user_ts 缺省（umo 永远是 platform:MessageType:session_id 形态，
-      不会与保留键 "v"/"triggers"/"unanswered"/"last_user_ts" 冲突）。
+    - 旧扁平（≤v2.1.2）：{umo: ts}——视为 triggers，计数全 0；
+      last_user_ts 以 triggers 时间戳回填（v4.3.1 A7：否则 prune 按 0
+      哨兵判「从未活动」，迁移会话首个 tick 被全回收）。umo 永远是
+      platform:MessageType:session_id 形态，不会与保留键
+      "v"/"triggers"/"unanswered"/"last_user_ts" 冲突。
 
     判定规则（v2.2.1）：只要出现任一保留键（"v"/"triggers"/"unanswered"/
     "last_user_ts"）即按 v2 语义解析——triggers 缺失/损坏时回空，绝不落入
     旧扁平分支把保留键当会话名（否则会产生每周期尝试发送的幽灵会话 "v"）。
+
+    条目级防御（v4.3.1 A6）：Infinity/NaN/非法值仅剔除所在条目，不清空
+    全表；任何输入都不抛异常。
 
     返回 (triggers, unanswered, last_user_ts)；输入非法（None/非 dict/
     结构损坏）一律返回三个空 dict，不抛异常。
@@ -461,34 +484,35 @@ def parse_proactive_state(data) -> tuple[dict, dict, dict]:
                 raw_unanswered = {}
             if not isinstance(raw_last_user, dict):
                 raw_last_user = {}
+            # v4.3.1（A6）：_finite_number 条目级过滤（NaN/Infinity/非法
+            # 仅剔除单条）；unanswered 先清洗再取整，避免 int(inf) 抛
+            # OverflowError 连累全表。
             triggers = {
-                str(k): float(v)
+                str(k): f
                 for k, v in raw_triggers.items()
-                if isinstance(k, str) and isinstance(v, (int, float))
-                and not isinstance(v, bool)
+                if isinstance(k, str) and (f := _finite_number(v)) is not None
             }
             unanswered = {
-                str(k): max(int(v), 0)
+                str(k): max(int(f), 0)
                 for k, v in raw_unanswered.items()
-                if isinstance(k, str) and isinstance(v, (int, float))
-                and not isinstance(v, bool)
+                if isinstance(k, str) and (f := _finite_number(v)) is not None
             }
             last_user_ts = {
-                str(k): float(v)
+                str(k): f
                 for k, v in raw_last_user.items()
-                if isinstance(k, str) and isinstance(v, (int, float))
-                and not isinstance(v, bool)
+                if isinstance(k, str) and (f := _finite_number(v)) is not None
             }
             return triggers, unanswered, last_user_ts
         # 旧扁平格式（无任何保留键）
         triggers = {
-            str(k): float(v)
+            str(k): f
             for k, v in data.items()
-            if isinstance(k, str) and isinstance(v, (int, float))
-            and not isinstance(v, bool)
+            if isinstance(k, str) and (f := _finite_number(v)) is not None
         }
-        return triggers, {}, {}
-    except (TypeError, ValueError):
+        # v4.3.1（A7）：扁平文件无 last_user_ts——以 triggers 时间戳回填，
+        # 避免迁移会话在首个 tick 被 prune 按 0 哨兵全回收。
+        return triggers, {}, dict(triggers)
+    except (TypeError, ValueError, OverflowError):
         return empty
 
 
@@ -496,6 +520,31 @@ def parse_proactive_state(data) -> tuple[dict, dict, dict]:
 # 提取上下文时跳过带此标记的 user 消息——那是插件代发的"假用户消息"，
 # 不是用户真实发言（v2.2.1：此前会把标记文本当成"用户最后说"污染上下文）。
 _PROACTIVE_HISTORY_MARKER = "[主动消息]"
+
+# v4.3.8：记忆检索/风格示例等注入段落会被拼进用户消息正文（形如
+# "[UNTRUSTED DATA] ... <relevant_memories> ..." 或 "【参考示例】..."）。
+# 主动消息只需要用户真正说的那半句：注入段既撑大 prompt，也可能触发
+# 内容审核（历史实测主动消息被 data_inspection_failed 拦截）。提取时先截断。
+# v4.3.9（R8-B）：补 <system_reminder> —— 框架每轮追加的时间提醒同样会作为
+# 独立的 text part 拼进用户消息；旧实现只截注入段，时间提醒会被当成"用户最后说"。
+_INJECTION_MARKERS = (
+    "[UNTRUSTED DATA]",
+    "<relevant_memories",
+    "【参考示例】",
+    "<system_reminder",
+)
+
+
+def _strip_injected(text: str) -> str:
+    """截掉注入/框架附加段落（记忆检索、参考示例、时间提醒），只留用户真话。"""
+    if not text:
+        return ""
+    cut = len(text)
+    for marker in _INJECTION_MARKERS:
+        idx = text.find(marker)
+        if idx != -1:
+            cut = min(cut, idx)
+    return text[:cut].strip()
 
 
 def extract_last_messages(history_raw, max_chars: int = 200) -> tuple[str, str]:
@@ -531,7 +580,7 @@ def extract_last_messages(history_raw, max_chars: int = 200) -> tuple[str, str]:
                     for p in content
                     if isinstance(p, dict) and p.get("type") == "text"
                 )
-            text = str(content)[:max_chars] if content else ""
+            text = _strip_injected(str(content))[:max_chars] if content else ""
             if role == "user":
                 if text.startswith(_PROACTIVE_HISTORY_MARKER):
                     # 插件代发的主动消息标记，不是用户真实发言
@@ -588,6 +637,9 @@ def strip_reasoning_markers(text: str) -> str:
 # - 引用用户原话做分析（「...」）
 # - 记录回顾词（"根据以往记录""我已回复"等）
 _MAX_GREETING_CHARS = 80
+
+# v4.3.9（R8-B）：信号词改三档判定，只有"强信号"仍按整句黑名单处理。
+# 强信号：只会出现在内部记录回顾/推理输出里，正常口语问候几乎不可能出现。
 _REASONING_SIGNAL_WORDS = (
     "根据以往记录",
     "以往记录",
@@ -599,27 +651,36 @@ _REASONING_SIGNAL_WORDS = (
     "综上所述",
     "总结一下",
     "分析如下",
-    # 内部决策用语：agent 推理自己该不该发消息时常用
-    "按规则",
-    "不发了",
-    "不发了，",
-    "等他先开口",
-    "等他回来",
-    "等他",
+)
+
+# 弱信号（内部决策用语）：自然口语里也可能出现（"这话我不该说"），因此判据
+# 改为「分位判定」——仅当命中落在开头 _SIGNAL_HEAD_CHARS 字内，或同时命中
+# ≥2 个不同弱信号时才判为推理泄漏；出现在句中后部的单个弱信号放过。
+# 窗口取 3 而非 6：中文分句极短，6 字窗口会把「这话我不该说」（不该说在
+# 第 3 字）这类自然句吞掉——实测 6 字窗口下自然语料仍有误杀。
+_SIGNAL_HEAD_CHARS = 3
+_MIN_WEAK_SIGNAL_HITS = 2
+_WEAK_REASONING_SIGNAL_WORDS = (
     "保持沉默",
     "沉默规则",
     "不主动发",
-    "不该说",
+    "按规则",
+    "不发了",
     "这时候硬找",
-    "反而",
-    "就不发",
-    "就不打扰",
     "先不开口",
-    "轮不到",
+    "不该说",
+    "就不发",
+    "等他先开口",
 )
-_QUOTE_CHARS = ("「", "」", '"', "“", "”")
+# 已移除（v4.3.9）：反而 / 等他 / 等他回来 / 轮不到 / 就不打扰。
+# 这些是自然口语高频词，旧实现单条即整句判死——实测 10 条自然问候被误杀 7 条
+# （"今天反而睡得挺好""我在等他回消息""这事儿轮不到我操心"…），而它们对
+# "模型把内部推理当正文"几乎没有判别力。回归语料见
+# tests/test_r8_proactive.py::TestSignalWordsNoFalseKill。
+
 # 引用用户原话的特征：成对引号且内文较长（≥5 字）。单词级口癖（如「好耶」）
 # 是风格注入教模型的正常表达，不构成引用，不应触发误杀。
+# （v4.3.9 删除死常量 `_QUOTE_CHARS`：定义后从未被任何代码引用。）
 _QUOTED_REFERENCE_RES = (
     re.compile(r"「([^「」]{5,})」"),
     re.compile(r"“([^“”]{5,})”"),
@@ -636,6 +697,133 @@ def _has_quoted_reference(text: str) -> bool:
     return any(rx.search(text) for rx in _QUOTED_REFERENCE_RES)
 
 
+def _mask_word(text: str, word: str) -> str:
+    """把命中词替换为等长占位（保持后续命中位置不变，且不被更短子串重复计数）。"""
+    return text.replace(word, "\x00" * len(word))
+
+
+def _collect_signal_hits(text: str, words) -> list[tuple[int, str]]:
+    """按「最长优先」收集命中 [(起始位置, 词)]；同一段文本不重复计数。
+
+    "等他先开口"与其中的短子串同时存在时只记长的那次——否则一个短语会被
+    算成多次弱信号命中，把「≥2 个同时命中」这条判据悄悄变成「一个也算」。
+    """
+    remaining = text
+    hits: list[tuple[int, str]] = []
+    for word in sorted(words, key=len, reverse=True):
+        pos = remaining.find(word)
+        if pos == -1:
+            continue
+        hits.append((pos, word))
+        remaining = _mask_word(remaining, word)
+    return hits
+
+
+def reasoning_signal_hit(text: str) -> str:
+    """返回命中的推理信号词（未命中返回空串）——v4.3.9 分位判定。
+
+    判定顺序：强信号整句命中 → 弱信号「句首 _SIGNAL_HEAD_CHARS 字内」或
+    「≥2 个不同弱信号同时命中」。返回值可直接写进日志，便于回答
+    "这条主动消息为什么被自己的质检拦掉"。
+    """
+    if not text:
+        return ""
+    for word in _REASONING_SIGNAL_WORDS:
+        if word in text:
+            return word
+    hits = _collect_signal_hits(text, _WEAK_REASONING_SIGNAL_WORDS)
+    if not hits:
+        return ""
+    if len(hits) >= _MIN_WEAK_SIGNAL_HITS:
+        return "+".join(word for _, word in hits)
+    pos, word = hits[0]
+    return word if pos < _SIGNAL_HEAD_CHARS else ""
+
+
+# 问候质检的拒绝原因码（v4.3.9）：调用方据此补独立计数与可读日志。
+# 背景：旧实现两条路径口径不一致——pipeline 路径被问候校验拦掉时**不计任何
+# 计数**（main.py:2304-2308 只有 warning），轻量路径计 `proactive_failed`
+# （main.py:2470-2475）。于是「被自己的质检拦掉多少条」根本观测不到。
+GREETING_REJECTION_CODES = (
+    "empty",  # 空文本 / 只有空白
+    "too_long",  # 超过 _MAX_GREETING_CHARS
+    "quoted_reference",  # 引用原话式成对引号
+    "reasoning_signal",  # 推理/记录回顾信号词
+)
+
+
+def explain_greeting_rejection(text: str) -> tuple[str, str]:
+    """问候质检判定：返回 (原因码, 明细)；通过时返回 ("", "")。
+
+    原因码取值见 `GREETING_REJECTION_CODES`；`reasoning_signal` 的明细是命中的
+    信号词（可能是 "词A+词B" 表示多次弱信号），其余原因给可读说明。
+    调用方应据此补独立计数（建议键 `proactive_greeting_rejected`）并打印原因，
+    替代旧实现的「只丢不发、日志不分类」。
+    """
+    if not text:
+        return "empty", ""
+    if len(text) > _MAX_GREETING_CHARS:
+        return "too_long", f"len={len(text)}>{_MAX_GREETING_CHARS}"
+    if _has_quoted_reference(text):
+        return "quoted_reference", ""
+    hit = reasoning_signal_hit(text)
+    if hit:
+        return "reasoning_signal", hit
+    return "", ""
+
+
+def classify_greeting_rejection(text: str) -> str:
+    """只要原因码（用于计数/分支），通过时返回空串。"""
+    return explain_greeting_rejection(text)[0]
+
+
+# 模型/框架失败的「伪回复」特征（v4.3.4）。框架在全部模型失败时不一定抛异常：
+# `text_chat` 可能返回一个 completion_text 为错误串的对象，`llm_generate` 的
+# 上层也可能把异常文本当结果返回。这些串会被当成模型输出继续往下走。
+# 危害：①问候校验把它当「非正常问候」丢弃，日志伪装成正常逻辑分支，故障被
+# 掩盖（2026-11-17 抖音/QQ 主动消息双双卡在此）；②错误串短于
+# `_MAX_GREETING_CHARS` 时可能被**直接发送给用户**。
+_ERROR_TEXT_MARKERS = (
+    "all chat models failed",
+    "chat models failed",
+    # v4.3.7（R7-P0）：框架 4.30.3 另有这两条真实文案，此前全部漏网。
+    # `All available chat models are unavailable.` 只有 42 字，旧实现既不在
+    # 黑名单内、又因短于 80 字通过 is_plausible_greeting，会被当问候发给用户。
+    "all available chat models",
+    "chat models are unavailable",
+    "badrequesterror",
+    "internal server error",
+    "service unavailable",
+    "rate limit",
+    "data_inspection_failed",
+    "error code:",
+    "traceback (most recent call last)",
+    "api key",
+    # 第三方 runner（coze/dify 等）的失败文案族
+    "请求失败：",
+    "请求失败:",
+)
+
+
+def looks_like_model_error(text: str) -> bool:
+    """文本是否其实是模型/框架的失败信息（而非模型生成的正文）。
+
+    只做前缀/标记匹配，不猜语义；命中即视为「生成失败」，调用方应放弃本轮
+    并按失败计数（`proactive_failed`），而不是继续走问候校验。
+
+    v4.3.7（R7-P0）分层说明：**首选判据是框架给出的结构化信号
+    `llm_resp.role == "err"`**（见 main.py `_generate_proactive_reply`），
+    本函数降级为「旧框架 / 第三方 runner 的兜底」——它们不一定填 role。
+    因此这里的标记表只补已知真实文案，不再作为唯一防线。
+    """
+    if not text:
+        return False
+    lowered = str(text).strip().lower()
+    if not lowered:
+        return False
+    return any(m in lowered for m in _ERROR_TEXT_MARKERS)
+
+
 def is_plausible_greeting(text: str) -> bool:
     """判断主动消息生成结果是否像一句正常问候（而非内部推理/记录回顾）。
 
@@ -644,19 +832,13 @@ def is_plausible_greeting(text: str) -> bool:
       2. 含"引用原话式"引号（成对引号且内文 ≥5 字，如引用用户原话做分析；
          单词级口癖短引用不触发——v2.2.1 放宽，此前任意引号字符即拒，
          会把风格档案注入的口癖表达成批误杀）；
-      3. 含记录回顾词（"根据以往记录""我已回复"等推理特征）。
+      3. 含记录回顾/内部决策信号词（v4.3.9 起分档：强信号整句命中；
+         弱信号仅句首窗口内或 ≥2 个同时命中——见 `reasoning_signal_hit`）。
 
     宁可漏发也不误发——主动消息是可选项，发不出比发错内容打扰用户好。
+    需要知道"为什么被拒"时改用 `explain_greeting_rejection`（原因码 + 明细）。
     """
-    if not text:
-        return False
-    if len(text) > _MAX_GREETING_CHARS:
-        return False
-    if _has_quoted_reference(text):
-        return False
-    if any(w in text for w in _REASONING_SIGNAL_WORDS):
-        return False
-    return True
+    return not explain_greeting_rejection(text)[0]
 
 
 def was_already_sent_by_agent(event: object) -> bool:
@@ -866,7 +1048,7 @@ def extract_recent_turns(
                     for p in content
                     if isinstance(p, dict) and p.get("type") == "text"
                 )
-            text = str(content).strip()[:max_chars] if content else ""
+            text = _strip_injected(str(content)).strip()[:max_chars] if content else ""
             if not text:
                 continue
             if role == "user":
@@ -994,6 +1176,9 @@ def parse_proactive_extras(data) -> tuple[dict, dict]:
 
     v2 及更早格式没有这两个键 → 返回两个空 dict（向后兼容）。条目级非法
     剔除不抛异常；followup 条目统一成 {"stage","due_ts","armed_ts"}。
+
+    v4.3.1（A6）：捕获 OverflowError（int(inf)）并按 math.isfinite 做
+    条目级过滤——单条 Infinity/NaN 只剔除该条，不清空全表、不抛异常。
     """
     if not isinstance(data, dict):
         return {}, {}
@@ -1007,24 +1192,28 @@ def parse_proactive_extras(data) -> tuple[dict, dict]:
                 stage = max(int(v.get("stage") or 1), 1)
                 due = float(v.get("due_ts") or 0.0)
                 armed = float(v.get("armed_ts") or 0.0)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if not (math.isfinite(due) and math.isfinite(armed)):
                 continue
             followups[k] = {"stage": stage, "due_ts": due, "armed_ts": armed}
     topic_used: dict[str, float] = {}
     raw_used = data.get("topic_used")
     if isinstance(raw_used, dict):
         for k, v in raw_used.items():
-            if (
-                isinstance(k, str)
-                and k
-                and isinstance(v, (int, float))
-                and not isinstance(v, bool)
-            ):
-                topic_used[k] = float(v)
+            if not (isinstance(k, str) and k):
+                continue
+            f = _finite_number(v)
+            if f is not None:
+                topic_used[k] = f
     return followups, topic_used
 
 
 # ---- 沉默自适应间隔 ----
+
+# 旧实现的倍率封顶档数（×1.9 封顶）。保留为默认值以兼容既有调用方与测试；
+# 运行期由 ProactiveState 传 max_scale_steps=0 交回 cap 约束（v4.3.9）。
+_LEGACY_MAX_SCALE_STEPS = 3
 
 
 def compute_next_delay_adaptive(
@@ -1034,14 +1223,26 @@ def compute_next_delay_adaptive(
     *,
     scale_step: float = 0.3,
     cap_minutes: int = 240,
+    max_scale_steps: int | None = None,
     rng: random.Random | None = None,
 ) -> int:
     """沉默自适应重排间隔（v3.9.0）：对方连续不回时，敲门节奏同步降温。
 
-    在 compute_next_delay 的基础上按未回复计数放大：×(1 + step×min(n,3))
-    （默认 step=0.3 → 1.3/1.6/1.9 倍封顶），再受 cap_minutes 总上限约束；
-    step<=0 或 n=0 时退化为原行为（用户刚发言后的重排不受影响）。
+    在 compute_next_delay 的基础上按未回复计数放大：×(1 + step×N)，N 为
+    参与放大的未回复条数，最后受 cap_minutes 总上限约束。
     冷落弧线管"语气"，这里管"频率"，二者互补。
+
+    `max_scale_steps`（v4.3.9/R8-B，解决 cap 永远不可达）：
+      - None（默认）：沿用旧行为 N=min(n,3)，默认 step=0.3 → 1.3/1.6/1.9 倍封顶；
+      - 0：**不限制档数**，让 cap_minutes 成为真正的硬上限（cap=0 时回落旧行为，
+        避免无界放大）；
+      - 正整数：N=min(n, 该值)。
+    旧实现固定 min(n,3) 导致倍率最高 1.9 倍：默认 base=45 时最大 86 分钟，
+    live base=30 时最大 76 分钟，`proactive_silence_scale_cap_minutes=240`
+    在任何合理配置下都不可达（R7-B P1-3）。
+
+    cap 语义自 v4.3.9 起是「绝对上限」：n=0 / step<=0 时同样受 cap 约束
+    （此前这两条早退路径直接返回 base_delay，cap 被绕过）。
     """
     base_delay = compute_next_delay(base_minutes, fluctuation_minutes, rng=rng)
     try:
@@ -1049,13 +1250,28 @@ def compute_next_delay_adaptive(
         n = max(int(unanswered or 0), 0)
     except (TypeError, ValueError):
         return base_delay
-    if step <= 0 or n == 0:
-        return base_delay
-    scaled = int(round(base_delay * (1.0 + step * min(n, 3))))
     try:
         cap = int(cap_minutes or 0)
     except (TypeError, ValueError):
         cap = 0
+
+    steps = 0
+    if step > 0 and n > 0:
+        if max_scale_steps is None:
+            steps = min(n, _LEGACY_MAX_SCALE_STEPS)
+        else:
+            try:
+                limit = int(max_scale_steps)
+            except (TypeError, ValueError):
+                limit = _LEGACY_MAX_SCALE_STEPS
+            if limit > 0:
+                steps = min(n, limit)
+            elif cap > 0:
+                steps = n  # 0/负数 + 有 cap：由 cap 兜底
+            else:
+                steps = min(n, _LEGACY_MAX_SCALE_STEPS)
+    scaled = int(round(base_delay * (1.0 + step * steps)))
     if cap > 0:
         scaled = min(scaled, cap)
     return max(scaled, MIN_DELAY_MINUTES)
+

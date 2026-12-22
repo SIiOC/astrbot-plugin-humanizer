@@ -52,8 +52,16 @@ class TestSeverityNormalize(unittest.TestCase):
             self.assertIn(r.get("severity"), HR.SEVERITIES, r["id"])
 
     def test_inject_count_within_cap(self):
+        # v4.3.11：内置 inject 池 22 条（>20 封顶），运行时 select_inject_subset
+        # 按「S1/S2 核心恒注 + S3 轮换 2 条」渲染，实际注入子集始终 ≤ 封顶。
         inject = [r for r in HR.BUILTIN_RULES if r["type"] == "inject" and r["enabled"]]
-        self.assertLessEqual(len(inject), HR.INJECT_MAX_RULES)
+        self.assertLessEqual(
+            len(HR.select_inject_subset(inject, 0)), HR.INJECT_MAX_RULES
+        )
+        for offset in range(4):
+            self.assertLessEqual(
+                len(HR.select_inject_subset(inject, offset)), HR.INJECT_MAX_RULES
+            )
 
 
 class TestSeverityMigrate(unittest.TestCase):

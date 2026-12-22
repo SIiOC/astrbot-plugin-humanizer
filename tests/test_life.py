@@ -91,9 +91,12 @@ class TestMoodForDay(unittest.TestCase):
 
 class TestTimeSlotOf(unittest.TestCase):
     def test_slots(self):
+        # v4.3.1（A5）：时段表统一到 time_flow 单一事实源后修正预期——
+        # 旧断言 (2,"深夜")/(6,"凌晨") 钉的是与 proactive/time_flow 分歧的
+        # 旧独立表（审查 A5 认定为 bug：两块同注一个 prompt 会自相矛盾）。
         cases = [
-            (2, "深夜"),
-            (6, "凌晨"),
+            (2, "凌晨"),
+            (6, "早上"),
             (10, "上午"),
             (12, "中午"),
             (15, "下午"),

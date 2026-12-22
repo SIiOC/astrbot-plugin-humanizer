@@ -139,6 +139,17 @@ def resolve_half_life_hours(elapsed_seconds, base_hours, absent_tier_days, absen
     与重逢文案（reunion_directive）配合，久别回聊仍带一丝"你消失好久"的余温。
     与 NEUTRAL_FLOOR 地板互补：地板保证不归零，这里控制衰减快慢。
 
+    ⚠️ **已知缺陷（v4.3.8，R8-C F5 实测，未修）**：本函数在
+    ``elapsed == absent_tier_days`` 处硬跳变（8h → 48h）。半衰期变长意味着
+    衰减变慢，于是 ``0.5 ** (elapsed/half)`` 在阈值处**向上反弹**：实测
+    elapsed=1.999d 强度 0.0157、2.000d 强度 0.5000（升 32 倍）——时间越久
+    情绪反而越强，非单调。
+
+    该缺陷**不能在保持向后兼容的前提下修复**：`tests/test_emotion_cold_war.py`
+    钉死了 ``1d→8h``、``3d→48h``，而单调不减要求 ``elapsed/half`` 非递减，
+    即需 ``24/8=3 <= 72/48=1.5``（不成立）。因此本函数保留阶跃语义，修复
+    方案见 ``docs/review/r8_c_perception.md`` §6（需同时改测试断言）。
+
     - base_hours<=0 → 0（总开关关，调用方原样跳过）；
     - 档位参数非法/负 → 回落默认 2 天 / 48 小时；
     - elapsed 非法/负 → 按 base_hours（时钟防御不放大残留）。

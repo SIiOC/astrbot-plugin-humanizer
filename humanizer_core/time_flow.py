@@ -202,7 +202,12 @@ def gap_context(
     now_ts: float | None,
     threshold_minutes: int = 30,
 ) -> str:
-    """距上次交流的粗粒度文案；不足阈值/未知/时钟回拨时返回空串（视为连续对话）。"""
+    """距上次交流的粗粒度文案；不足阈值/未知/时钟回拨时返回空串（视为连续对话）。
+
+    .. deprecated:: v4.3.1
+        自 v4.3.1 起无生产调用方（审查 A8，生产链路用 gap_context_mixed），
+        保留供既有测试与潜在外部引用；新代码请用 gap_context_mixed。行为不变。
+    """
     if last_ts is None or now_ts is None:
         return ""
     try:
@@ -285,6 +290,16 @@ def gap_context_mixed(
 # <time_context> 注入块（合并构建器）
 # ============================================================
 
+# v4.3.11：生活状态归属护栏。LLM 时间线模式此前的时段行无主语
+#（「当前时段：下午 · 图书馆自习 · 在图书馆」），模型容易把 bot 自己的
+# 日程误读成用户的行程。护栏紧贴状态行注入，明确该状态只是 bot 自己的，
+# 并禁止替对方编造位置/经历/打算。
+STATE_OWNERSHIP_GUARD = (
+    "注意：上面的状态/时段是你自己的日程，不是对方的位置或行程；"
+    "对方没说过的位置、经历、打算不要替对方编，不确定就直接问。"
+)
+
+
 def build_state_block(
     now: datetime,
     gap_text: str = "",
@@ -300,8 +315,9 @@ def build_state_block(
     """组装统一的时间上下文注入块（墙钟 + 距上次交流 + 生活状态 + 节奏 + 连续性）。
 
     单一事实源：墙钟只出现一次；生活状态行标签可切换——
-    - LLM 时间线模式：state_label="当前时段"（"下午 · 咖啡店打工 · 心情带劲"）
-    - 基础模式：state_label="当前状态"（"正在吃早饭 · 心情平静"）
+    - LLM 时间线模式：state_label="你自己当前时段"（"下午 · 咖啡店打工 · 心情带劲"；
+      v4.3.11 起主链改用此标签明确主语，旧的「当前时段」仅 deprecated 包装仍用）
+    - 基础模式：state_label="你自己当前状态"（"你正在：吃早饭 · 心情：平静"）
     - rhythm_text（v3.5.0 节奏引擎）：可选的对话节奏指令行（hot/cold 档注入，
       warm 档为空串不注入）
     - continuity_line（v3.6.0 连续性分级）：可选的「隔了多久、该用什么方式
@@ -321,6 +337,8 @@ def build_state_block(
         lines.append(last_chat_line)
     if state_text:
         lines.append(f"{state_label}：{state_text}")
+        # v4.3.11：状态行归属护栏（仅在有状态行时注入，无状态注入零开销）。
+        lines.append(STATE_OWNERSHIP_GUARD)
     if rhythm_text:
         lines.append(rhythm_text)
     if continuity_line:
@@ -574,7 +592,12 @@ def build_time_block(
     slot_text: str = "",
     include_wall_clock: bool = True,
 ) -> str:
-    """LLM 时间线模式注入块（时段行用「当前时段」标签，兼容历史格式）。"""
+    """LLM 时间线模式注入块（时段行用「当前时段」标签，兼容历史格式）。
+
+    .. deprecated:: v4.3.1
+        自 v4.3.1 起无生产调用方（审查 A8，生产链路用 build_state_block），
+        保留供既有测试与潜在外部引用；新代码请用 build_state_block。行为不变。
+    """
     return build_state_block(
         now, gap_text, slot_text,
         include_wall_clock=include_wall_clock,
@@ -958,6 +981,7 @@ __all__ = [
     "parse_time_slot",
     "rhythm_heat",
     "RHYTHM_DIRECTIVES",
+    "STATE_OWNERSHIP_GUARD",
     "section_of",
     "select_current_slot",
 ]

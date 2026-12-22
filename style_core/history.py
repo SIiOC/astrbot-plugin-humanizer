@@ -114,17 +114,26 @@ def collect_pairs_from_db(
 ) -> list[tuple[str, str]]:
     """从最近若干会话收集用户消息对；按用户文本去重。
 
-    ``user_id_like`` 传发送者 QQ 号即可（内部按 ``%:QQ`` 匹配 AstrBot 的
-    ``platform:FriendMessage:QQ`` 结构）；群聊的 user_id 是群号，本函数
-    只适合私聊。返回按时间从旧到新排列，最多 ``pair_limit`` 对。
+    ``user_id_like`` 传发送者 QQ 号即可。v4.3.1(S2)：宿主 conversations.user_id
+    存完整 UMO（platform:MessageType:session_id），匹配限定
+    ``%:FriendMessage:<id>`` ——只采私聊，群号恰等于管理员 ID 时不再把群聊
+    历史（含其他成员发言）误采为本人语料；ID 中的 LIKE 通配符（%/_/\\）
+    转义后按字面匹配（ESCAPE '\\'）。返回按时间从旧到新排列，最多
+    ``pair_limit`` 对。
     """
     if not db_path or not os.path.exists(db_path):
         return []
     clauses = []
     params: list[str] = []
     if user_id_like:
-        clauses.append("user_id LIKE ?")
-        params.append(f"%:{user_id_like}")
+        # v4.3.1(S2)：限定私聊 + 转义通配符，保持参数化与只读连接
+        escaped = (
+            user_id_like.replace("\\", "\\\\")
+            .replace("%", "\\%")
+            .replace("_", "\\_")
+        )
+        clauses.append("user_id LIKE ? ESCAPE '\\'")
+        params.append(f"%:FriendMessage:{escaped}")
     if platform_id:
         clauses.append("platform_id = ?")
         params.append(platform_id)

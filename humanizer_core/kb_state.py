@@ -72,11 +72,23 @@ def load_state(path) -> dict:
 
 
 def save_state(path, state: dict) -> None:
-    """原子写全量指纹状态。"""
-    _atomic_write_json(
-        Path(path),
-        {"version": 1, "updated": time.time(), "kbs": dict(state or {})},
-    )
+    """原子写全量指纹状态。
+
+    v4.3.1(FS3)：加异常守卫——写盘失败（磁盘满/权限/路径非法）只记日志
+    不抛出，指纹丢失最多触发一次重建，不应打断调用方（KB 同步/导入）流程。
+    """
+    try:
+        _atomic_write_json(
+            Path(path),
+            {"version": 1, "updated": time.time(), "kbs": dict(state or {})},
+        )
+    except Exception as e:  # noqa: BLE001
+        try:
+            from astrbot.api import logger
+
+            logger.warning(f"[Humanizer] kb_index_state 写盘失败: {e}")
+        except Exception:  # noqa: BLE001
+            pass
 
 
 async def iter_all_documents(kb, page_size: int = 100) -> list:
@@ -86,7 +98,7 @@ async def iter_all_documents(kb, page_size: int = 100) -> list:
     list_documents/count_documents 协程），本模块保持零 astrbot 依赖。
     容错语义（不可变更，均有测试钉死）：
     - 无 list_documents 属性 → 空列表
-    - count_documents 异常 → total=None（仅依赖页长判断终止）
+    - count_documents 异常/返回非整数 → total=None（仅依赖页长判断终止）
     - 单页请求异常 → 丢弃后续页、保留已累计部分
     - 空页/短页/offset 达 total → 正常终止
     """
@@ -94,7 +106,9 @@ async def iter_all_documents(kb, page_size: int = 100) -> list:
     if not hasattr(kb, "list_documents"):
         return docs
     try:
-        total = await kb.count_documents()
+        # v4.3.1(FS3)：int(total) 移入 try——服务端返回非数值（如字符串）
+        # 时此前会在循环条件里抛 ValueError；现按 total=None 走页长终止。
+        total = int(await kb.count_documents())
     except Exception:  # noqa: BLE001
         total = None
     offset = 0
@@ -107,7 +121,7 @@ async def iter_all_documents(kb, page_size: int = 100) -> list:
             break
         docs.extend(page)
         offset += len(page)
-        if len(page) < page_size or (total is not None and offset >= int(total)):
+        if len(page) < page_size or (total is not None and offset >= total):
             break
     return docs
 

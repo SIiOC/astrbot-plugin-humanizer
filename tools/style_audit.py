@@ -26,6 +26,50 @@ if _ROOT not in sys.path:
 from style_core.corpus import read_pool
 from style_core.fingerprint import collect_user_texts, compute_fingerprint
 
+_ELLIPSIS_RE = re.compile(r"…{2,}|\.{3,}")
+
+
+def ellipsis_positions(texts) -> dict[str, float]:
+    """统计省略号的位置分布（v4.3.5）。
+
+    动机：2026-11-19 实测 bot 回复 **93.8% 以「……」开头、句尾 0%**，而真实语料
+    2210 条里省略号**全部在句中**（句首 0 / 句尾 0）。「占比正常但位置全是句首」
+    是占比例指标（`ellipsis_ratio`）看不见的退化，故单列成指标。
+
+    Returns:
+        {"head_ratio","mid_ratio","tail_ratio","with_ellipsis_ratio"}，分母均为消息数。
+    """
+    total = 0
+    head = mid = tail = 0
+    for text in texts or ():
+        t = (text or "").strip()
+        if not t:
+            continue
+        total += 1
+        m = _ELLIPSIS_RE.search(t)
+        if not m:
+            continue
+        if m.start() == 0:
+            head += 1
+        elif m.end() >= len(t):
+            tail += 1
+        else:
+            mid += 1
+    if not total:
+        return {
+            "head_ratio": 0.0,
+            "mid_ratio": 0.0,
+            "tail_ratio": 0.0,
+            "with_ellipsis_ratio": 0.0,
+        }
+    return {
+        "head_ratio": round(head / total, 4),
+        "mid_ratio": round(mid / total, 4),
+        "tail_ratio": round(tail / total, 4),
+        "with_ellipsis_ratio": round((head + mid + tail) / total, 4),
+    }
+
+
 _COMPARE_KEYS = (
     ("avg_chars", "平均句长"),
     ("median_chars", "中位句长"),
@@ -66,7 +110,7 @@ def load_conversation(db_path: str, conversation_id: str = "") -> tuple[str, lis
         else:
             row = con.execute(
                 "select conversation_id, content from conversations "
-                "where platform_id='qq_napcat' order by updated_at desc limit 1"
+                "order by updated_at desc limit 1"
             ).fetchone()
         if not row:
             return "", []
@@ -289,6 +333,25 @@ def main(argv: list[str] | None = None) -> int:
     print("目标判定:", "达标" if report["goal_pass"] else "未达标")
     for item in goal_checks:
         print(f"  [{'通过' if item['pass'] else '未通过'}] {item['label']}：{item['actual']}")
+
+    # v4.3.5：省略号位置分布。占比例正常但「位置全在句首」是盲区——真实语料
+    # 2210 条里省略号全在句中（句首 0 / 句尾 0），bot 曾 93.8% 用句首。
+    pos = ellipsis_positions(replies)
+    report["ellipsis_positions"] = pos
+    if args.json:
+        with open(args.json, "w", encoding="utf-8") as f:
+            json.dump(report, f, ensure_ascii=False, indent=2)
+    print(
+        "省略号位置: "
+        f"句首 {pos['head_ratio'] * 100:.0f}% · 句中 {pos['mid_ratio'] * 100:.0f}% · "
+        f"句尾 {pos['tail_ratio'] * 100:.0f}%"
+        f"（语料基准：句首 0% / 句中 100% / 句尾 0%）"
+    )
+    if pos["head_ratio"] >= 0.30:
+        print(
+            "  [警告] 句首省略号占比过高——模型把「停顿」学成了起手式；"
+            "检查 few-shot 是否示范了以「……」开头的样本。"
+        )
     return 1 if args.strict and deviations else 0
 
 

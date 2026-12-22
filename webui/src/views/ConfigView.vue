@@ -194,7 +194,8 @@ const GROUP_LABELS: Record<string, string> = {
   time: '感知 · 时间与节奏',
   emotion: '感知 · 情绪惯性',
   proactive: '主动 · 聊天与追问',
-  typing: '发送 · 延迟分段与防护',
+  // v4.3.1：与 schema 组名对齐（分段发送 v4.2.0 起停用）
+  typing: '发送 · 延迟与防护',
   growth: '成长档案 · 私聊元数据',
 }
 const GROUP_HINTS: Record<string, string> = {
@@ -204,7 +205,8 @@ const GROUP_HINTS: Record<string, string> = {
   time: '时间感知档位、间隙/节奏/历法/生活状态',
   emotion: '跨消息的轻微情绪状态与时间衰减',
   proactive: '主动聊天预设、话题选择与轻追问',
-  typing: '打字延迟、消息分段与防抖防护',
+  // v4.3.1：与 schema hint 对齐（整条发送，split_* 仅保留兼容）
+  typing: '打字延迟、QQ 输入状态、消息防抖与发送纪律（整条发送）',
   growth: '仅私聊按会话与宿主角色隔离；仅保存消息元数据，不保存消息正文；不会按天数自动晋级。日志损坏时只读且不写回。',
 }
 

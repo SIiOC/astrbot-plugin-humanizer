@@ -21,6 +21,12 @@ STATS_KEYS: tuple[str, ...] = (
     "qc_rule_hits",
     "proactive_failed",
     "proactive_timeout",
+    # v4.3.9（R8-B）：被自身问候质检拦下的条数。此前 pipeline 路径被拦不计
+    # 任何计数、轻量路径记在 proactive_failed 里，导致「质检误杀多少条」不可观测。
+    "proactive_greeting_rejected",
+    # v4.3.9（R8-E）：打字延迟「补零」次数。补足式语义下生效次数长期为 0，
+    # 但此前只记生效不记补零，无法从 stats 判断「延迟是否在工作」。
+    "typing_delay_skipped",
 )
 
 # 事件流标签：key -> (tag, 人类可读说明)
@@ -33,10 +39,12 @@ EVENT_LABELS: dict[str, tuple[str, str]] = {
     "split_sent": ("分段", "回复拆分为多条消息发送"),
     "qc_checked": ("质检", "QC 规则检查轮次（只读观测）"),
     "typing_delay_applied": ("发送", "拟人打字延迟实际生效"),
+    "typing_delay_skipped": ("发送", "目标延迟已被自然耗时覆盖（补零）"),
     "debounce_merged": ("发送", "防抖合并了多条消息"),
     "qc_rule_hits": ("质检", "规则质检命中条数"),
     "proactive_failed": ("主动", "主动消息生成/发送失败"),
     "proactive_timeout": ("主动", "主动消息生成超时"),
+    "proactive_greeting_rejected": ("主动", "主动消息被自身质检拦下（非发送失败）"),
 }
 
 __all__ = ["STATS_KEYS", "EVENT_LABELS"]

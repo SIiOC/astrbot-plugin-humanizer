@@ -44,14 +44,21 @@ class TestMigrateFlatToGroups(unittest.TestCase):
             "idle_after_minutes",
         ):
             self.assertNotIn(k, flat)
-        # 分组存在且值保留
-        self.assertEqual(flat["humanize"]["rewrite_model"], "xiaomi-token-plan/mimo-v2.5-pro")
+        # 分组存在且**仍存活**的键值保留
         self.assertEqual(flat["humanize"]["min_length"], 5)
-        self.assertEqual(flat["humanize"]["remove_reasoning"], True)
         self.assertEqual(flat["proactive"]["enable_proactive"], True)
         self.assertEqual(flat["proactive"]["idle_after_minutes"], 30)
         self.assertEqual(flat["proactive"]["proactive_quiet_hours"], "22:00-07:00")
         self.assertEqual(flat["proactive"]["proactive_prompt"], "自定义模板")
+        # v4.3.2：已下线功能的死键不再写入分组（迁移清单与 schema 对齐，
+        # 否则写进去后宿主下次加载又当 schema 外键剥离）
+        for dead in (
+            "enable_llm_rewrite",
+            "rewrite_model",
+            "remove_reasoning",
+            "max_chars",
+        ):
+            self.assertNotIn(dead, flat["humanize"])
 
     def test_already_grouped_no_change(self):
         """已是分组结构：不迁移，返回 False。"""

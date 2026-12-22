@@ -22,8 +22,10 @@ v2.3.0 新增 decision_rules / interaction_scripts（字符串列表）与 corre
 不依赖 astrbot，便于单元测试。
 """
 
+import hashlib
 import json
 import os
+import uuid
 
 # 档案允许的顶层字段（其余字段保留但忽略，便于未来扩展）
 ALLOWED_FIELDS = {
@@ -156,7 +158,9 @@ def load_profile_file(path: str) -> dict | None:
     try:
         with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
-    except (OSError, json.JSONDecodeError):
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        # v4.3.2：非法 UTF-8 档案此前会抛 UnicodeDecodeError 上抛，
+        # 单个坏字节文件拖垮 list_profiles 整目录（对齐 corpus.read_pool 容错）。
         return None
     if validate_profile(data) is not None:
         return None
@@ -205,11 +209,34 @@ def find_profile(styles_dir: str, name: str) -> dict | None:
 
 def save_profile_file(styles_dir: str, profile: dict) -> str:
     """保存档案到 styles 目录，返回保存的文件路径。
-    文件名由 name 生成（非法文件名字符替换为 _）。"""
+    文件名由 name 生成（非法文件名字符替换为 _）。
+
+    v4.3.1(F4)：
+    - 原子写（tmp + os.replace）——崩溃不再留半截文件导致档案静默消失；
+    - 文件名碰撞防护：sanitization 后不同 name 可能落到同一文件名
+      （"a/b" 与 "a:b" 都 → a_b.json）。目标文件已存在且其 name 与待写
+      档案不同名时，追加由 name 决定的确定性短后缀，避免覆盖他人档案；
+      同名档案仍原位更新（覆盖语义不变）。
+    """
     name = profile.get("name", "unnamed")
     safe = "".join(c if c.isalnum() or c in "_-" else "_" for c in name)
     safe = safe or "unnamed"
     path = os.path.join(styles_dir, f"{safe}.json")
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(profile, f, ensure_ascii=False, indent=2)
+    if os.path.exists(path):
+        existing = load_profile_file(path)
+        if existing is not None and existing.get("name") != name:
+            suffix = hashlib.md5(name.encode("utf-8")).hexdigest()[:8]
+            path = os.path.join(styles_dir, f"{safe}_{suffix}.json")
+    tmp = path + f".{uuid.uuid4().hex[:8]}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(profile, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+    finally:
+        # 失败时清理临时文件；成功后 tmp 已被 replace 掉，不存在
+        if os.path.exists(tmp):
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
     return path

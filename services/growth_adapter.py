@@ -39,18 +39,66 @@ def _friend_message_types() -> frozenset[str]:
 
 _FRIEND_TYPES = _friend_message_types()
 
+#: 失败日志节流窗口（秒）。成长观察是逐消息调用，异常若逐条记录会把日志刷爆；
+#: 首次失败立刻记一行，之后同类失败按窗口折叠并带累计次数。
+_FAILURE_LOG_INTERVAL = 600.0
+
+
+def _log_warning(message: str) -> None:
+    """失败可观测出口：宿主 logger 可用就写 warning，离线单测里静默跳过。"""
+    try:
+        from astrbot.api import logger
+
+        logger.warning(f"[Humanizer] {message}")
+    except Exception:  # noqa: BLE001
+        pass
+
 
 class GrowthAdapter:
     def __init__(self, data_dir: Path | None, config_getter: Callable, context):
         self._config_getter = config_getter
         self._context = context
+        # R8-F：成长域此前把异常全吞（prepare/note_bot/observe_delivery/tick 的
+        # except 里 return），线上「成长页没数据」无法区分三种情况：没启用 /
+        # 真的没有消息 / 每次都在抛异常。这里补计数 + 节流日志，并在 snapshot()
+        # 里随同一份响应暴露（控制台可直接读，不需要改 main.py）。
+        # 注意顺序：失败容器必须先于 GrowthService 初始化——构造期 _config()
+        # 抛异常时 _record_failure 就会用到它们。
+        self._failures: dict[str, int] = {}
+        self._last_failure = ''
+        self._failure_logged_at: dict[str, float] = {}
         self.service = GrowthService(data_dir, self._config())
         self._last_tick = 0.0
+
+    def _record_failure(self, kind: str, exc: BaseException) -> None:
+        """累计一次失败并节流记录一行日志；绝不向外抛。"""
+        self._failures[kind] = self._failures.get(kind, 0) + 1
+        # 只保留「哪一步 + 异常类型」进快照：异常原文可能带路径/账号，
+        # 快照会经 Web 响应到控制台，不把原文放进去。
+        self._last_failure = f"{kind}:{type(exc).__name__}"
+        now = time.time()
+        total = self._failures[kind]
+        last = self._failure_logged_at.get(kind, 0.0)
+        if total == 1 or now - last >= _FAILURE_LOG_INTERVAL:
+            self._failure_logged_at[kind] = now
+            detail = ''
+            # growth.debug 打开时才带异常原文（默认关，避免路径/账号进日志）。
+            live_config = getattr(getattr(self, 'service', None), 'config', None) or {}
+            if bool(live_config.get('debug')):
+                detail = f'：{str(exc)[:160]}'
+            _log_warning(
+                f'成长观察器 {kind} 失败（累计 {total} 次，最近 {type(exc).__name__}{detail}）'
+            )
+
+    def failures(self) -> dict[str, int]:
+        """失败计数副本（只读；供 snapshot/测试使用）。"""
+        return dict(self._failures)
 
     def _config(self) -> dict:
         try:
             return normalize_config(self._config_getter())
-        except Exception:
+        except Exception as exc:  # noqa: BLE001
+            self._record_failure('config', exc)
             return normalize_config({})
 
     def _active(self) -> bool:
@@ -102,13 +150,26 @@ class GrowthAdapter:
             if conversation is None:
                 return '', ''
             manager = self._context.persona_manager
-            cfg = self._context.get_config(umo=event.unified_msg_origin) or {}
-            selected, persona, _, special = await manager.resolve_selected_persona(
-                umo=event.unified_msg_origin,
-                conversation_persona_id=conversation.persona_id,
-                platform_name=event.get_platform_name(),
-                provider_settings=cfg.get('provider_settings', {}),
-            )
+            # v4.3.12：对齐 main._get_curr_persona_prompt 的双宿主兼容策略——
+            # 宿主 4.30+ 签名收敛为 (*, umo, platform_name) -> 3 元组；
+            # 宿主 ≤4.29 接受 conversation_persona_id / provider_settings -> 4 元组。
+            try:
+                resolved = await manager.resolve_selected_persona(
+                    umo=event.unified_msg_origin,
+                    platform_name=event.get_platform_name(),
+                )
+            except TypeError:
+                cfg = self._context.get_config(umo=event.unified_msg_origin) or {}
+                resolved = await manager.resolve_selected_persona(
+                    umo=event.unified_msg_origin,
+                    conversation_persona_id=conversation.persona_id,
+                    platform_name=event.get_platform_name(),
+                    provider_settings=cfg.get('provider_settings', {}),
+                )
+            if len(resolved) == 3:
+                selected, persona, special = resolved
+            else:
+                selected, persona, _, special = resolved
             # Include content identity too: editing a persona in place must not
             # silently reuse a different personality's observations.
             persona_prompt = persona.get('prompt', '') if isinstance(persona, Mapping) else ''
@@ -125,8 +186,11 @@ class GrowthAdapter:
                 text = str(getattr(event, 'message_str', '') or '').strip()
                 await asyncio.to_thread(self.service.note_user, scope, 'user:' + turn, now, min(len(text), 1000000))
             return await asyncio.to_thread(self.service.render, scope, now)
-        except Exception:
+        except Exception as exc:  # noqa: BLE001
             # Do not guess an "unknown" persona or combine unrelated scopes.
+            # R8-F：失败计数 + 节流日志，否则 persona 解析 API 变更会让成长域
+            # 整整一版静默失效（旧实现此处只有 return）。
+            self._record_failure('prepare', exc)
             self._set(event, '_humanizer_growth_scope', None)
             return '', ''
 
@@ -138,7 +202,8 @@ class GrowthAdapter:
             return False
         try:
             return self.service.note_bot(scope, 'bot:' + self._turn_id(event), time.time(), min(text_length, 1000000), source)
-        except Exception:
+        except Exception as exc:  # noqa: BLE001
+            self._record_failure('delivery', exc)
             return False
 
     def observe_delivery(self, event) -> None:
@@ -167,8 +232,9 @@ class GrowthAdapter:
                 length = sum(len(str(getattr(comp, 'text', '') or '')) for comp in chain)
                 if length:
                     await asyncio.to_thread(self.note_bot, event, length, 'proactive' if is_cron else 'reply')
-            except Exception:
-                pass
+            except Exception as exc:  # noqa: BLE001
+                # 发送包装内的任何异常都不得改变 transport 结果，但也必须可观测。
+                self._record_failure('delivery', exc)
             return outcome
 
         event.send = observed_send
@@ -179,16 +245,43 @@ class GrowthAdapter:
             return
         interval = self.service.config['tick_minutes'] * 60
         if now - self._last_tick >= interval:
-            self.service.tick(now)
+            # R8-F：main._time_flush_loop 对 growth.tick 只有裸 `except: pass`
+            # （无日志），失败在日志里完全不可见；这里先兜住并计数，让
+            # 「维护循环一直在抛异常」可被控制台读到。
+            try:
+                self.service.tick(now)
+            except Exception as exc:  # noqa: BLE001
+                self._record_failure('tick', exc)
+                return
             self._last_tick = now
 
     def snapshot(self, scope_id: str = '') -> dict:
         self.service.configure(self._config())
-        return self.service.snapshot(scope_id)
+        state = self.service.snapshot(scope_id)
+        # R8-F：适配器层失败（配置读取 / persona 解析 / 发送观察 / 维护 tick）
+        # 不会进 GrowthService 的 pending/stuck 计数器，此前在控制台完全不可见。
+        # 合并进同一份快照，前端忽略未知字段，无需改 webui/src。
+        if self._failures:
+            state['adapter_failures'] = dict(self._failures)
+            state['adapter_last_failure'] = self._last_failure
+        return state
 
     def events(self, scope_id: str = '', limit: int = 50) -> list:
         self.service.configure(self._config())
         return self.service.events(scope_id, limit)
+
+    def diary(
+        self, scope_id: str = '', days: int = 7, tz_offset_minutes: int = 0
+    ) -> dict:
+        """v4.3.2（P1-1）：成长日记委托。
+
+        此前 adapter 只有 snapshot/events，web_growth_diary 调 growth.diary
+        必抛 AttributeError → 路由恒 503（growth.enabled=false 也不能幸免）。
+        与 snapshot/events 一致：先按当前配置刷新服务，再投影（禁用态由
+        GrowthService.diary 返回零值日记，不报错）。
+        """
+        self.service.configure(self._config())
+        return self.service.diary(scope_id, days, tz_offset_minutes)
 
     def close(self) -> None:
         self.service.close()

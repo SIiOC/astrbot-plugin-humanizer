@@ -56,7 +56,9 @@ def parse_jsonl(text: str) -> list[tuple[str, str]]:
     - {"user": "...", "assistant": "..."} 单行即一对
     """
     pairs = []
-    buf = []
+    # v4.3.2：三种形态各用独立缓冲，避免混排时滑窗错配产生伪对。
+    role_pending: str | None = None   # role=user 待配对的内容
+    content_prev: str | None = None   # 无 role 的相邻内容配对
     for line in text.splitlines():
         line = line.strip()
         if not line:
@@ -75,22 +77,25 @@ def parse_jsonl(text: str) -> list[tuple[str, str]]:
         content = obj.get("content")
         if content is None:
             continue
-        role = obj.get("role", "")
-        if role == "assistant":
-            buf.append(content)
-            if len(buf) >= 2:
-                p = _normalize_pair(buf[-2], buf[-1])
+        role = str(obj.get("role", "") or "")
+        if role == "user":
+            role_pending = content
+        elif role == "assistant":
+            if role_pending is not None:
+                p = _normalize_pair(role_pending, content)
                 if p:
                     pairs.append(p)
-        elif role == "user":
-            buf.append(content)
-        else:
+            role_pending = None
+        elif not role:
             # 无 role 标记（仅 {"content": ...}）：相邻两行直接配对
-            buf.append(content)
-            if len(buf) >= 2:
-                p = _normalize_pair(buf[-2], buf[-1])
+            if content_prev is not None:
+                p = _normalize_pair(content_prev, content)
                 if p:
                     pairs.append(p)
+                content_prev = None
+            else:
+                content_prev = content
+        # 其它 role（system 等）忽略，不参与配对
     return pairs
 
 
@@ -135,16 +140,21 @@ def parse_json_array(text: str) -> list[tuple[str, str]]:
 
 
 def parse_csv(text: str) -> list[tuple[str, str]]:
-    """csv：取 query/response 或 user/assistant 或 content/text 列。"""
+    """csv：取 query/response 或 user/assistant 或 content/text 列。
+
+    v4.3.1(F2)：表头按小写匹配、按**原始大小写键**取值——
+    {lower: original} 映射。此前用小写列名去查 DictReader 的原始键，
+    大写表头（如 Excel 导出的 "Query,Response"）全部取 None，静默导入为空。
+    """
     reader = csv.DictReader(io.StringIO(text))
     if not reader.fieldnames:
         return []
-    fn = [f.strip().lower() for f in reader.fieldnames]
-    q_col = next((c for c in ("query", "user", "q") if c in fn), None)
-    r_col = next((c for c in ("response", "assistant", "answer", "a") if c in fn), None)
+    col_by_lower = {f.strip().lower(): f for f in reader.fieldnames}
+    q_col = next((col_by_lower[c] for c in ("query", "user", "q") if c in col_by_lower), None)
+    r_col = next((col_by_lower[c] for c in ("response", "assistant", "answer", "a") if c in col_by_lower), None)
     if q_col is None or r_col is None:
         # 退化为 content/text 列相邻成对
-        c_col = next((c for c in ("content", "text") if c in fn), None)
+        c_col = next((col_by_lower[c] for c in ("content", "text") if c in col_by_lower), None)
         if c_col is None:
             return []
         rows = [row.get(c_col, "") for row in reader]
@@ -334,6 +344,24 @@ def merge_pool_rows(*row_lists) -> list[dict]:
     return merged
 
 
+def _user_side_rows(rows) -> list[dict]:
+    """只保留「用户侧」语料行（role 缺失/空视为用户侧，兼容纯 content 池）。
+
+    v4.3.9（R8-D）：风格提炼学的是**这个人怎么说话**，助手台词不属于被模仿
+    对象。实测 live 池 user_corpus.jsonl 2210 行 = 1105 user + 1105 assistant，
+    `sample_merged(base, user, 100)` 采出 51 user + 49 assistant——将近一半
+    提炼样本不是用户本人说的，正是档案里混入"助手腔"句式的来源之一。
+    """
+    out: list[dict] = []
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        role = str(row.get("role", "") or "").strip().lower()
+        if not role or role in ("user", "human"):
+            out.append(row)
+    return out
+
+
 def sample_merged(base_rows: list[dict], user_rows: list[dict], n_lines: int,
                   seed: int = 42) -> list[dict]:
     """从「有效语料」（base + 用户导入）采样，用户语料优先。
@@ -342,6 +370,11 @@ def sample_merged(base_rows: list[dict], user_rows: list[dict], n_lines: int,
     - 用户语料够 n_lines 则全部从用户语料采样
     - 不够则用户语料全采，不足部分从 base 补足
     n_lines 为行数（自动取偶数，保证 user/assistant 成对）。
+
+    v4.3.9（R8-D）：采样前先过滤到用户侧行（见 ``_user_side_rows``）。调用方
+    按「1 行 = 1 句」把 content 送进提炼提示词，因此过滤后行数不变、句子数
+    不变，只是把助手台词换成了同等数量的用户原话——提炼对象与被模仿对象
+    对齐。某一路池子全是助手行时保留原样（宁可用也别空转）。
     """
     if n_lines <= 0:
         return []
@@ -349,7 +382,8 @@ def sample_merged(base_rows: list[dict], user_rows: list[dict], n_lines: int,
     if n_lines <= 0:
         return []
     rng = random.Random(seed)
-    user_rows = list(user_rows)
+    user_rows = _user_side_rows(user_rows) or list(user_rows or [])
+    base_rows = _user_side_rows(base_rows) or list(base_rows or [])
     rng.shuffle(user_rows)
     picked = user_rows[:n_lines]
     need = n_lines - len(picked)

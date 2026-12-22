@@ -314,6 +314,67 @@ def gap_reference(snapshot: TimeContextSnapshot) -> Any:
     return snapshot.previous_seen
 
 
+# ---------------------------------------------------------------------------
+# v4.9.0（R8-C F3/O3）：感知块各行的独立开关闸门
+#
+# v4.3.8 的 `main._time_context_block` 里 `enable_gap=False` 会提前 `return
+# state_text`，把 rhythm/continuity/calendar/days/last_chat/clock 六个**各自
+# 独立、schema 里各自有 hint 的**键一起静默废掉（R7-C P1-4，v4.3.8 仍在）。
+# 这里把「哪一行该出现」抽成纯函数：每一行只看自己的开关，`empty` 才表达
+# 「一行都没有，整块不注入」。main 侧改用后，早返回只剩 `empty` 一处。
+# ---------------------------------------------------------------------------
+
+# 感知块可能出现的行（"life" 与 "gap" 之外的都是独立开关）
+CONTEXT_PARTS = (
+    "gap",        # enable_gap：距上次交流
+    "life",       # enable_life：生活状态
+    "clock",      # include_wall_clock：当前时间
+    "rhythm",     # rhythm_enable：热度节奏
+    "continuity", # continuity_inject：连续性分档
+    "calendar",   # include_calendar：历法/节气
+    "days",       # include_first_seen：相识天数
+    "last_chat",  # include_last_chat：双向最后发言
+)
+
+
+def resolve_context_gates(
+    *,
+    enable_gap: Any = True,
+    enable_life: Any = True,
+    include_wall_clock: Any = True,
+    rhythm_enable: Any = True,
+    continuity_inject: Any = True,
+    include_calendar: Any = True,
+    include_first_seen: Any = False,
+    include_last_chat: Any = False,
+) -> dict[str, bool]:
+    """把感知块各行的开关解耦成互不影响的闸门（v4.9.0，R8-C F3，纯函数）。
+
+    与 v4.3.8 主链的区别只有一处、但很关键：**`enable_gap` 只关掉 ``gap``
+    这一行**，不再连带关掉 rhythm / continuity / calendar / days / last_chat /
+    clock。``empty`` 为真时调用方应整块不注入（对空块做一次早返回就够）。
+
+    >>> g = resolve_context_gates(enable_gap=False, include_calendar=True)
+    >>> g["gap"], g["calendar"], g["empty"]
+    (False, True, False)
+
+    :returns: 每个 part 一个 bool（键名见 :data:`CONTEXT_PARTS`），外加
+        ``"empty"``——所有 part 都为假时为 True。
+    """
+    gates = {
+        "gap": bool(enable_gap),
+        "life": bool(enable_life),
+        "clock": bool(include_wall_clock),
+        "rhythm": bool(rhythm_enable),
+        "continuity": bool(continuity_inject),
+        "calendar": bool(include_calendar),
+        "days": bool(include_first_seen),
+        "last_chat": bool(include_last_chat),
+    }
+    gates["empty"] = not any(gates[part] for part in CONTEXT_PARTS)
+    return gates
+
+
 def silence_reference(snapshot: TimeContextSnapshot) -> Any:
     """Return ``snapshot.user_last_ts`` without merging directional fields."""
     return snapshot.user_last_ts
@@ -359,9 +420,11 @@ def build_snapshot(
 
 
 __all__ = [
+    "CONTEXT_PARTS",
     "Clock",
     "TimeContextSnapshot",
     "build_snapshot",
     "gap_reference",
+    "resolve_context_gates",
     "silence_reference",
 ]

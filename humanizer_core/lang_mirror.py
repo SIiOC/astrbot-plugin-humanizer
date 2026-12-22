@@ -31,6 +31,12 @@ PHRASE_MIN_FREQ = 3            # 短语最低出现次数（渲染时过滤，�
 PHRASE_TOPK_DEFAULT = 3        # 注入的高频短语数
 PHRASE_STORE_LIMIT = 40        # 画像里最多保留的短语数（原始计数，按权重淘汰）
 PHRASE_PRUNE_MAX = 200         # 每次落库/渲染前参与去重叠的最多候选数（控成本）
+# observe() 只产出 2~4 字 n-gram；prune_phrases 的 k-gram 索引按此上限建桶，
+# 超长候选（只会来自手改写/外部导入的画像）走兜底比对。
+_MAX_FRAGMENT_N = 4
+# 索引层数上限：长候选也要能被短候选匹到（桶内是「长并到短锚点」），
+# 这一层数只影响「超长候选两两之间」的兜底规模。
+_INDEX_MAX_N = 8
 MAX_PROCESS_CHARS = 200        # 单条消息参与统计的最大字符数（控成本）
 
 # 纯 CJK/字母/数字 的滑窗提取用；标点空白全部视作边界
@@ -122,13 +128,61 @@ def observe(profile, text: str, ts: float = 0.0, profanity_filter: bool = True) 
     return base
 
 
+def same_source_fragment(a: str, b: str) -> bool:
+    """两个候选是否同源 n-gram 碎片（v4.9.0，R8-C O1）。
+
+    滑窗采集对同一段文本会同时产出「步进 1 格」的多个等长窗口，它们**互不
+    包含**但共享 `len-1` 个连续字符：
+
+    - 「比基尼比基尼」→ `比基尼`（3 次）/ `基尼比` / `尼比基`：两两共享 2 字；
+    - 「哈哈哈今天真开心」→ `哈哈今` / `哈今真` / `今真开` / `真开心`：相邻共享 2 字。
+
+    v4.1.1 的 `prune_phrases` 只判完全包含（`a in b or b in a`），这类部分
+    重叠全部留下（R7-C 实测 live 画像残留 7 组），注入块可能同时出现
+    「比基尼」和「基尼比基」这种半个词的碎片。判据：短串的某个
+    `max(2, min_len-1)` 长连续片段出现在长串里——同源步进 1 格必然满足，
+    不同来源的无关短语通常只共享 1 个字而不满足。2 字候选的阈值退化为 2
+    （等价完全包含），因此不会把「你好」「你们」这类正常共字词合并。
+
+    实现刻意走「短串所有 need-gram 去长串里找子串」（C 层子串搜索），
+    不用 LCS DP——`observe` 每条消息都会调 `prune_phrases`，候选上限 200，
+    需要它够快。
+    """
+    if not a or not b:
+        return False
+    if a in b or b in a:
+        return True
+    short, longer = (a, b) if len(a) <= len(b) else (b, a)
+    need = max(2, len(short) - 1)
+    if need > len(longer) or need > len(short):
+        return False
+    return any(
+        short[i : i + need] in longer for i in range(0, len(short) - need + 1)
+    )
+
+
 def prune_phrases(freq, limit: int = PHRASE_STORE_LIMIT) -> dict:
-    """去除互相包含的重叠 n-gram 碎片（v4.1.1 P1）。
+    """去除互相重叠的 n-gram 碎片（v4.1.1 P1；v4.9.0 补部分重叠 + 传递合并）。
 
     滑窗采集会为「比基尼」同时产出「比基/基尼/尼比基尼」等互相包含的碎片；
     直接按 频次×长度 取 topk 会把无意义碎片注入给模型。规则：按
-    频次×长度 从高到低保留，若某候选与已保留项存在包含关系则丢弃
-    （短碎片被长词解释、长串包含已知短词都属于重复信息）。
+    频次×长度 从高到低，把**同源**候选（完全包含，或共享 `min_len-1` 个连续
+    字符的滑窗碎片，见 `same_source_fragment`）并成一类，每类只保留分数最高
+    的代表。
+
+    v4.1.1 只做「已保留 vs 新候选」的两两包含判定，两个漏洞：
+    1. 部分重叠（`比基尼` / `基尼比`）互不包含 → 全保留（R7-C 实测 live 画像
+       残留 7 组；另一会话残留 54 组）；
+    2. 不传递（`哈哈今` / `哈今真` / `今真开` / `真开心`：保留第 1、3 个，
+       第 2 个桥接的两个碎片仍是重复信息）。
+
+    实现要点（成本）：本函数在 `observe()` 里**每条用户消息**都会跑，候选上限
+    `PHRASE_PRUNE_MAX=200`。朴素两两判定是 O(n²)（200 候选 ≈ 2 万次碎片比对，
+    实测 17.9 ms/次，比 v4.1.1 的 0.12 ms 慢 150 倍）。因此改用「按 k-gram
+    入桶 + 并查集」：同源关系必然表现为共享某个 `>= need` 的连续片段，
+    把候选按 2~4 字片段入桶，桶内再做 need 校验，复杂度降到 O(n·len)；
+    长度 > 4 的候选（只可能来自手改写操作，采集侧不会产出）走一次兜底比对。
+
     输入非法时安全回落空表。
     """
     if not isinstance(freq, dict):
@@ -143,12 +197,75 @@ def prune_phrases(freq, limit: int = PHRASE_STORE_LIMIT) -> dict:
             continue
         if n > 0:
             items.append((k, n))
+    # 排序键保持 v4.1.1 的「频次×长度」单键（稳定排序 → 同分按采集顺序）：
+    # 滑窗先入 2-gram 再入 3/4-gram，「绝了」(6×2=12) 与「绝了这个」(3×4=12)
+    # 同分时必须以更常见/更早采集的短词为代表（tests/test_lang_mirror.py 钉死）。
     items.sort(key=lambda kv: kv[1] * len(kv[0]), reverse=True)
-    kept: list[tuple[str, int]] = []
-    for cand, n in items[: max(1, int(PHRASE_PRUNE_MAX))]:
-        if any(cand in other or other in cand for other, _ in kept):
+    cands = items[: max(1, int(PHRASE_PRUNE_MAX))]
+    total = len(cands)
+    if total <= 1:
+        return dict(cands)
+
+    parent = list(range(total))
+
+    def find(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    def union(i: int, j: int) -> None:
+        ri, rj = find(i), find(j)
+        if ri != rj:
+            parent[rj] = ri
+
+    # 1) 按 k-gram 入桶。桶内判定可整批做，不必两两：
+    #    两候选同源的充要条件是「共享某个长度 need = max(2, min_len-1) 的连续
+    #    片段」，而 need <= k 等价于 min_len <= k+1——即**只看更短的那个候选**。
+    #    所以在第 k 层桶内：长度 <= k+1 的候选彼此必然同源（星形并到锚点），
+    #    更长的候选只与这些短候选同源（同样并到锚点）。桶内 O(bucket) 完成，
+    #    避免「全体候选共享一个通用片段」时退化成 O(n²)。
+    buckets: dict[tuple[int, str], list[int]] = {}
+    for idx, (word, _n) in enumerate(cands):
+        for k in range(2, min(len(word), _INDEX_MAX_N) + 1):
+            for start in range(0, len(word) - k + 1):
+                buckets.setdefault((k, word[start : start + k]), []).append(idx)
+    for (k, _gram), ids in buckets.items():
+        if len(ids) < 2:
             continue
-        kept.append((cand, n))
+        anchor = -1
+        for i in ids:
+            if len(cands[i][0]) <= k + 1:
+                if anchor < 0:
+                    anchor = i
+                else:
+                    union(anchor, i)
+        if anchor < 0:
+            continue
+        for i in ids:
+            if len(cands[i][0]) > k + 1:
+                union(anchor, i)
+
+    # 2) 兜底：索引只到 _INDEX_MAX_N 层，两组「超长候选」（> _INDEX_MAX_N 字）
+    #    之间若 need > _INDEX_MAX_N 就覆盖不到；这种输入不会由采集侧产生
+    #    （observe 只产 2~4 字 n-gram，只可能来自手改/外部导入的画像），
+    #    单独两两比对。真实画像此列表恒为空，不会引入 O(n²) 成本。
+    long_ids = [i for i, (word, _n) in enumerate(cands) if len(word) > _INDEX_MAX_N]
+    for x, i in enumerate(long_ids):
+        for j in long_ids[x + 1 :]:
+            if find(i) == find(j):
+                continue
+            if same_source_fragment(cands[i][0], cands[j][0]):
+                union(i, j)
+
+    kept: list[tuple[str, int]] = []
+    seen: set[int] = set()
+    for i in range(total):  # cands 已按分数降序 → 类内首个即代表
+        root = find(i)
+        if root in seen:
+            continue
+        seen.add(root)
+        kept.append(cands[i])
         if len(kept) >= max(1, int(limit)):
             break
     return dict(kept)
@@ -172,7 +289,12 @@ def _phrase_blocked(phrase: str, profanity_filter: bool = True) -> bool:
 
 
 def convergence(profile) -> float:
-    """趋同度 0~1：观察样本量的对数渐近（前 30 条增长最快，200 条近满）。"""
+    """趋同度 0~1：观察样本量的对数渐近（前 30 条增长最快，200 条近满）。
+
+    .. deprecated:: v4.3.1
+        自 v4.3.1 起无生产调用方（审查 A8），保留供既有测试与潜在外部
+        引用；新代码请勿依赖。行为不变。
+    """
     if not _valid(profile):
         return 0.0
     n = _as_int(profile.get("msg_count", 0))
@@ -255,4 +377,5 @@ __all__ = [
     "observe",
     "prune_phrases",
     "prune_profiles",
+    "same_source_fragment",
 ]

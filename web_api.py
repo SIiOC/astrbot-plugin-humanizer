@@ -60,6 +60,10 @@ ROUTE_SPECS: tuple[tuple[str, str, list[str], str], ...] = (
     ("corpus/import", "import_corpus", ["POST"], "导入语料文本"),
     ("corpus/upload", "upload_corpus", ["POST"], "上传语料文件"),
     ("proactive", "get_proactive", ["GET"], "主动聊天状态"),
+    # R8-F 对账：models 是**前端零调用**的兼容端点（8 个视图里没有任何
+    # apiGet('models')）。v4.1.0 移除 LLM 深度改写后唯一消费方已不存在，
+    # 响应的 current 字段恒为空串（见 list_models）。保留仅为不破坏旧调用方，
+    # 不要再给它加功能；下个 minor 可考虑移除。
     ("models", "list_models", ["GET"], "模型列表"),
     ("sessions", "list_sessions", ["GET"], "会话列表"),
     ("sessions/history", "get_session_history", ["GET"], "会话消息流"),
@@ -120,7 +124,20 @@ def _validate_config_value(item: dict, value: Any) -> str | None:
             return "需要数字"
         if not math.isfinite(float(value)):
             return "数字必须是有限值"
-    elif schema_type in ("string", "file", "text"):
+    elif schema_type == "file":
+        # R8-F（v4.3.8 后）：``file`` 类型的语义是「文件路径」，AstrBot 官方配置面板把它
+        # 解析成字符串，但本插件 style.custom_corpus_files 的默认值是**列表**
+        # （_conf_schema.json:95-97）。旧实现把 file 归到 string 分支，于是同一个
+        # 键在官方面板是列表、在控制台校验器是字符串，直接调用本接口保存列表
+        # 必被判「需要字符串」。这里两种形态都接受，列表项必须是字符串。
+        if isinstance(value, str):
+            pass
+        elif isinstance(value, list):
+            if not all(isinstance(v, str) for v in value):
+                return "文件路径列表项必须都是字符串"
+        else:
+            return "需要文件路径字符串或文件路径列表"
+    elif schema_type in ("string", "text"):
         if not isinstance(value, str):
             return "需要字符串"
     elif schema_type == "list":
@@ -216,6 +233,98 @@ def _rollback_config(plugin, backup: dict[str, dict]) -> None:
             plugin.config[group] = dict(snapshot)
 
 
+# ----------------------------------------------------------------------
+# 请求参数契约（R8-F（v4.3.8 后）：同一参数在命令侧/Web 侧、以及四条风格
+# 写路由之间的校验口径必须一致——不一致会造成「控制台拦住、命令放行」或
+# 「写盘成功但读取校验永远失败」）
+# ----------------------------------------------------------------------
+#: 风格档案名上限，与 `style_core.profiles.validate_profile` 的 1-32 对齐。
+_STYLE_NAME_MAX = 32
+
+
+def _style_name_error(name: str) -> str:
+    """校验风格名；返回空串表示通过。
+
+    超限名必须**在入口**拦住：``save_profile_file`` 不校验名字，落盘后
+    ``load_profile_file`` 会 ``validate_profile`` 失败返回 None，档案对
+    ``list_profiles`` 永久隐身（静默失踪，用户只看到「生成成功」）。
+    """
+    if not (1 <= len(name) <= _STYLE_NAME_MAX):
+        return f"风格名需 1-{_STYLE_NAME_MAX} 个字符"
+    return ""
+
+
+def _parse_int_query(
+    raw: Any, *, default: int, minimum: int, maximum: int
+) -> tuple[int | None, str]:
+    """解析整数型 query 参数，返回 ``(值, 错误文案)``。
+
+    只接受字符串（框架 query 恒为 str）——直接调用接口传 JSON 数字一律拒绝，
+    避免「类型宽松解析」掩盖前端回归。``default`` 仅在参数缺省时生效
+    （缺省 = 空串）。
+    """
+    if raw is None or raw == "":
+        return default, ""
+    if not isinstance(raw, str):
+        return None, "参数须为整数"
+    try:
+        value = int(raw.strip())
+    except (TypeError, ValueError):
+        return None, "参数须为整数"
+    if not minimum <= value <= maximum:
+        return None, f"须为 {minimum} 至 {maximum} 的整数"
+    return value, ""
+
+
+def _parse_growth_scope(query: Any, *, required: bool) -> tuple[str, str]:
+    """成长档案 scope 参数契约（growth/state、growth/events、growth/diary 共用）。
+
+    返回 ``(scope, 错误文案)``，错误文案非空即 400。三条路由**必须**用同一套
+    规则，否则「同一个 scope 值在一条路由合法、在另一条非法」：
+
+    - ``required=False``（growth/state）：空 scope 合法，语义是**跨会话概览**；
+      响应里用 ``view`` 字段显式区分 ``overview`` / ``scope``，调用方不必再靠
+      「参数有没有出现」猜语义。
+    - ``required=True``（growth/events、growth/diary）：这批数据只能属于某个
+      具体会话，空 scope 不得返回「看起来正常的空结果」。
+
+    非空值必须是 64 位小写十六进制（sha256），原文（umo / 账号）永不入库。
+    """
+    from humanizer_core.growth_engine import is_scope_id
+
+    try:
+        raw = query.get("scope", "") or ""
+    except Exception:  # noqa: BLE001 —— 宿主 query 对象异常按缺省处理
+        raw = ""
+    if not isinstance(raw, str):
+        return "", "成长档案标识无效"
+    scope = raw.strip()
+    if not scope:
+        if required:
+            return "", "需要有效的成长档案标识"
+        return "", ""
+    if not is_scope_id(scope):
+        return "", "成长档案标识无效"
+    return scope, ""
+
+
+def _growth_service_error(context: str, exc: Exception) -> Any:
+    """成长路由异常 → 状态码分层（R8-F）。
+
+    服务层 ``ValueError`` 表示**入参不合法**（例如 ``events()`` 的 limit 越界），
+    此前被 ``except Exception`` 一并报成 503「服务不可用」，误导排障方向；现在
+    400 与 503 分开。异常详情仍只进服务端日志，不进响应体。
+    """
+    from astrbot.api.web import json_response
+
+    if isinstance(exc, ValueError):
+        _log_warn(f"{context}: {exc}")
+        return json_response(
+            {"ok": False, "error": f"{context}：参数不合法"}, status_code=400
+        )
+    return _server_error(context, exc, status_code=503)
+
+
 class HumanizerWebAPI:
     """页面数据接口。复用插件实例的配置与业务方法，不持有独立状态。"""
 
@@ -246,7 +355,9 @@ class HumanizerWebAPI:
         except Exception as e:  # noqa: BLE001
             result = {g: {} for g in groups}
             degraded = True
-            error = f"配置读取失败: {e}"
+            # v4.3.1(S7)：异常详情只进日志，不进响应
+            _log_warn(f"配置读取失败: {e}")
+            error = "配置读取失败，请稍后重试（详情见服务端日志）"
         # v2.9：附带 _conf_schema.json 的 description/hint（前端用于中文 label 与提示）
         meta = _load_config_schema()
         # v2.9.4.1：动态选项枚举——控制台配置页据此渲染下拉
@@ -256,7 +367,9 @@ class HumanizerWebAPI:
         except Exception as e:  # noqa: BLE001
             options = {}
             degraded = True
-            error = error or f"配置选项枚举失败: {e}"
+            # v4.3.1(S7)：异常详情只进日志，不进响应
+            _log_warn(f"配置选项枚举失败: {e}")
+            error = error or "配置选项枚举失败，请稍后重试（详情见服务端日志）"
         payload: dict[str, Any] = {
             "ok": True,
             "config": result,
@@ -275,6 +388,10 @@ class HumanizerWebAPI:
             payload = await request.json() or {}
         except Exception:  # noqa: BLE001
             return json_response({"ok": False, "error": "请求体不是有效 JSON"}, status_code=400)
+        # v4.3.2（P3）：truthy 非对象 JSON（数组/字符串/数字）此前在 payload.get
+        # 抛未捕获 AttributeError→500；补守卫返回 400（对齐 post_rules）。
+        if not isinstance(payload, dict):
+            return json_response({"ok": False, "error": "请求体必须是 JSON 对象"}, status_code=400)
         groups = _schema_group_names()
         updates = {g: payload.get(g) for g in groups if isinstance(payload.get(g), dict)}
         if not updates:
@@ -326,8 +443,22 @@ class HumanizerWebAPI:
         except Exception as e:  # noqa: BLE001
             # v4.1.9：显式 degraded——前端据此显示错误条，而不是把失败渲染成
             # 「风格 0 个 / 主动关 / 生活关」等看似正常的空状态。
+            # v4.3.1(S7)：异常详情只进日志，不进响应。
+            _log_warn(f"状态读取失败: {e}")
             status = {"styles": [], "degraded": True}
-            status["error"] = f"状态读取失败: {e}"
+            status["error"] = "状态读取失败，请稍后重试（详情见服务端日志）"
+        else:
+            # R8-F：`main.web_status()` 的降级分支把真实异常记在 **debug** 级别
+            # （main.py 的 web_status 里 `except Exception: logger.debug(...)`），
+            # 而落盘日志按 INFO 过滤——实测 live 日志 8.8MB / 14768 行里
+            # [DEBUG] 行数为 0，用户按响应里的「详情见插件日志」去翻什么也看不到。
+            # 这里在 Web 层补一条 warning，把「降级发生了」至少留一行，不依赖
+            # 插件侧日志级别。
+            if status.get("degraded"):
+                _log_warn(
+                    "状态快照降级（web_status 内部异常，详情需插件侧 warning）："
+                    f"{status.get('error') or '未提供原因'}"
+                )
         return json_response({"ok": True, "status": status})
 
     # ------------------------------------------------------------------
@@ -340,7 +471,7 @@ class HumanizerWebAPI:
             profiles = _list_profiles(self.plugin)
             current = self.plugin.web_active_style()
         except Exception as e:  # noqa: BLE001
-            return json_response({"ok": False, "error": f"风格读取失败: {e}"}, status_code=500)
+            return _server_error("风格读取失败", e)  # v4.3.1(S7)
         return json_response({"ok": True, "styles": profiles, "current": current})
 
     async def use_style(self) -> Any:
@@ -350,10 +481,15 @@ class HumanizerWebAPI:
             payload = await request.json() or {}
         except Exception:  # noqa: BLE001
             return json_response({"ok": False, "error": "请求体不是有效 JSON"}, status_code=400)
+        # v4.3.2（P3）：truthy 非对象 JSON（数组/字符串/数字）此前在 payload.get
+        # 抛未捕获 AttributeError→500；补守卫返回 400（对齐 post_rules）。
+        if not isinstance(payload, dict):
+            return json_response({"ok": False, "error": "请求体必须是 JSON 对象"}, status_code=400)
         name = str(payload.get("name") or "").strip()
         # 与档案校验（1-32 字）对齐——超限名会导致写盘成功但读取校验永远失败
-        if not (1 <= len(name) <= 32):
-            return json_response({"ok": False, "error": "风格名需 1-32 个字符"}, status_code=400)
+        name_error = _style_name_error(name)
+        if name_error:
+            return json_response({"ok": False, "error": name_error}, status_code=400)
         try:
             from style_core.profiles import find_profile
 
@@ -362,7 +498,7 @@ class HumanizerWebAPI:
             self.plugin.web_set_active_style(name)
             await self.plugin.config.save_config_async()
         except Exception as e:  # noqa: BLE001
-            return json_response({"ok": False, "error": f"切换失败: {e}"}, status_code=500)
+            return _server_error("切换失败", e)  # v4.3.1(S7)
         return json_response({"ok": True, "name": name})
 
     async def build_style(self) -> Any:
@@ -373,10 +509,15 @@ class HumanizerWebAPI:
             payload = await request.json() or {}
         except Exception:  # noqa: BLE001
             return json_response({"ok": False, "error": "请求体不是有效 JSON"}, status_code=400)
+        # v4.3.2（P3）：truthy 非对象 JSON（数组/字符串/数字）此前在 payload.get
+        # 抛未捕获 AttributeError→500；补守卫返回 400（对齐 post_rules）。
+        if not isinstance(payload, dict):
+            return json_response({"ok": False, "error": "请求体必须是 JSON 对象"}, status_code=400)
         name = str(payload.get("name") or "").strip()
         # 与档案校验（1-32 字）对齐——超限名会导致写盘成功但读取校验永远失败
-        if not (1 <= len(name) <= 32):
-            return json_response({"ok": False, "error": "风格名需 1-32 个字符"}, status_code=400)
+        name_error = _style_name_error(name)
+        if name_error:
+            return json_response({"ok": False, "error": name_error}, status_code=400)
         try:
             if self.plugin.web_building():
                 return json_response({"ok": False, "error": "已有提炼任务进行中，请稍候"}, status_code=409)
@@ -391,7 +532,7 @@ class HumanizerWebAPI:
                     status_code=500,
                 )
         except Exception as e:  # noqa: BLE001
-            return json_response({"ok": False, "error": f"提炼失败: {e}"}, status_code=500)
+            return _server_error("提炼失败", e)  # v4.3.1(S7)
         return json_response({"ok": True, "name": name})
 
     async def correct_style(self) -> Any:
@@ -402,10 +543,17 @@ class HumanizerWebAPI:
             payload = await request.json() or {}
         except Exception:  # noqa: BLE001
             return json_response({"ok": False, "error": "请求体不是有效 JSON"}, status_code=400)
+        # v4.3.2（P3）：truthy 非对象 JSON（数组/字符串/数字）此前在 payload.get
+        # 抛未捕获 AttributeError→500；补守卫返回 400（对齐 post_rules）。
+        if not isinstance(payload, dict):
+            return json_response({"ok": False, "error": "请求体必须是 JSON 对象"}, status_code=400)
         name = str(payload.get("name") or "").strip()
         body = str(payload.get("body") or "").strip()
-        if not name or not body:
-            return json_response({"ok": False, "error": "缺少风格名或纠错内容"}, status_code=400)
+        name_error = _style_name_error(name)
+        if name_error:
+            return json_response({"ok": False, "error": name_error}, status_code=400)
+        if not body:
+            return json_response({"ok": False, "error": "缺少纠错内容"}, status_code=400)
         try:
             from style_core.profiles import add_correction, find_profile, save_profile_file
 
@@ -425,10 +573,15 @@ class HumanizerWebAPI:
             correct = fix_part.strip()
             if not scene.strip() or not wrong or not correct:
                 return json_response({"ok": False, "error": "场景/错误说法/正确说法不能为空"}, status_code=400)
-            new_profile = add_correction(profile, scene.strip(), wrong, correct)
+            # v4.3.1(S1)：add_correction 恒返回 (profile, err) 元组，必须解包——
+            # 此前直接把 tuple 传给 save_profile_file 导致控制台纠错恒 500。
+            # err 非空（含「纠错已满」）返回 400 带原因；成功才落盘。
+            new_profile, err = add_correction(profile, scene.strip(), wrong, correct)
+            if err:
+                return json_response({"ok": False, "error": err}, status_code=400)
             save_profile_file(self.plugin.web_styles_dir(), new_profile)
         except Exception as e:  # noqa: BLE001
-            return json_response({"ok": False, "error": f"纠错失败: {e}"}, status_code=500)
+            return _server_error("纠错失败", e)
         return json_response({"ok": True})
 
     async def generate_style(self) -> Any:
@@ -445,11 +598,19 @@ class HumanizerWebAPI:
             payload = await request.json() or {}
         except Exception:  # noqa: BLE001
             return json_response({"ok": False, "error": "请求体不是有效 JSON"}, status_code=400)
+        # v4.3.2（P3）：truthy 非对象 JSON（数组/字符串/数字）此前在 payload.get
+        # 抛未捕获 AttributeError→500；补守卫返回 400（对齐 post_rules）。
+        if not isinstance(payload, dict):
+            return json_response({"ok": False, "error": "请求体必须是 JSON 对象"}, status_code=400)
         name = str(payload.get("name") or "").strip()
         source = str(payload.get("source") or "corpus").strip()
         body = str(payload.get("body") or "").strip()
-        if not name:
-            return json_response({"ok": False, "error": "缺少风格名"}, status_code=400)
+        # R8-F：这条路由会**新建档案并落盘**，此前只校验非空、不校验长度，
+        # 33 字以上的名字能写进 styles/ 却永远读不回来（list_profiles 静默跳过）。
+        # 与 use_style / build_style 统一走同一校验函数。
+        name_error = _style_name_error(name)
+        if name_error:
+            return json_response({"ok": False, "error": name_error}, status_code=400)
         if source not in ("corpus", "colleague"):
             return json_response({"ok": False, "error": f"未知数据来源: {source}"}, status_code=400)
         try:
@@ -504,7 +665,7 @@ class HumanizerWebAPI:
             await self.plugin.config.save_config_async()
             self.plugin.web_refresh_schema_options()
         except Exception as e:  # noqa: BLE001
-            return json_response({"ok": False, "error": f"生成失败: {e}"}, status_code=500)
+            return _server_error("生成失败", e)  # v4.3.1(S7)
         return json_response({"ok": True, "name": name, "source": source})
 
     # ------------------------------------------------------------------
@@ -525,7 +686,7 @@ class HumanizerWebAPI:
             # 行数÷2 才是问答对数（user/assistant 各一行），与 pool_stats 口径一致
             eff_pairs = sum(1 for r in effective if r.get("content", "").strip()) // 2
         except Exception as e:  # noqa: BLE001
-            return json_response({"ok": False, "error": f"语料读取失败: {e}"}, status_code=500)
+            return _server_error("语料读取失败", e)  # v4.3.1(S7)
         return json_response(
             {
                 "ok": True,
@@ -543,6 +704,10 @@ class HumanizerWebAPI:
             payload = await request.json() or {}
         except Exception:  # noqa: BLE001
             return json_response({"ok": False, "error": "请求体不是有效 JSON"}, status_code=400)
+        # v4.3.2（P3）：truthy 非对象 JSON（数组/字符串/数字）此前在 payload.get
+        # 抛未捕获 AttributeError→500；补守卫返回 400（对齐 post_rules）。
+        if not isinstance(payload, dict):
+            return json_response({"ok": False, "error": "请求体必须是 JSON 对象"}, status_code=400)
         text = str(payload.get("text") or "").strip()
         if not text:
             return json_response({"ok": False, "error": "没有可导入的语料"}, status_code=400)
@@ -557,7 +722,7 @@ class HumanizerWebAPI:
                 return json_response({"ok": False, "error": "未能从文本解析出任何语料"}, status_code=400)
             inserted = append_pairs_to_pool(self.plugin.web_user_corpus_path(), pairs)
         except Exception as e:  # noqa: BLE001
-            return json_response({"ok": False, "error": f"导入失败: {e}"}, status_code=500)
+            return _server_error("导入失败", e)  # v4.3.1(S7)
         return json_response({"ok": True, "inserted": inserted})
 
     async def upload_corpus(self) -> Any:
@@ -609,7 +774,7 @@ class HumanizerWebAPI:
                     return json_response({"ok": False, "error": "文件超过 10MB 上限"}, status_code=413)
                 _chunks.append(_chunk)
         except Exception as e:  # noqa: BLE001
-            return json_response({"ok": False, "error": f"读取文件失败: {e}"}, status_code=400)
+            return _server_error("读取文件失败", e, status_code=400)  # v4.3.1(S7)
         data = b"".join(_chunks)
         if not data.strip():
             return json_response({"ok": False, "error": "文件内容为空"}, status_code=400)
@@ -622,7 +787,7 @@ class HumanizerWebAPI:
                 return json_response({"ok": False, "error": "未能从文件解析出任何语料"}, status_code=400)
             inserted = append_pairs_to_pool(self.plugin.web_user_corpus_path(), pairs)
         except Exception as e:  # noqa: BLE001
-            return json_response({"ok": False, "error": f"导入失败: {e}"}, status_code=500)
+            return _server_error("导入失败", e)  # v4.3.1(S7)
         return json_response({"ok": True, "inserted": inserted, "filename": filename})
 
     # ------------------------------------------------------------------
@@ -640,7 +805,7 @@ class HumanizerWebAPI:
         try:
             view = self.plugin.web_proactive_view()
         except Exception as e:  # noqa: BLE001
-            return json_response({"ok": False, "error": f"状态读取失败: {e}"}, status_code=500)
+            return _server_error("状态读取失败", e)  # v4.3.1(S7)
         quiet = view.get("quiet_hours", "")
         active = view.get("active_hours", "")
         allowlist = list(view.get("session_allowlist") or [])
@@ -699,7 +864,7 @@ class HumanizerWebAPI:
                     }
                 )
         except Exception as e:  # noqa: BLE001
-            return json_response({"ok": False, "error": f"状态读取失败: {e}"}, status_code=500)
+            return _server_error("状态读取失败", e)  # v4.3.1(S7)
         return json_response(
             {
                 "ok": True,
@@ -731,7 +896,7 @@ class HumanizerWebAPI:
 
             rows = await collect_models(self.plugin.context, self.plugin.web_model_cache())
         except Exception as e:  # noqa: BLE001
-            return json_response({"ok": False, "error": f"模型列表读取失败: {e}"}, status_code=500)
+            return _server_error("模型列表读取失败", e)  # v4.3.1(S7)
         return json_response(
             {
                 "ok": True,
@@ -742,81 +907,96 @@ class HumanizerWebAPI:
         )
 
     # ------------------------------------------------------------------
-    # 会话历史（记录回看）
+    # 成长档案（只读元数据）
     # ------------------------------------------------------------------
     async def get_growth_state(self) -> Any:
-        from astrbot.api.web import json_response, request
-        from humanizer_core.growth_engine import is_scope_id
+        """成长档案概览 / 单会话状态（R8-F：两语义用 ``view`` 显式区分）。
 
-        scope = request.query.get("scope", "") or ""
-        if not isinstance(scope, str) or (scope and not is_scope_id(scope)):
-            return json_response({"ok": False, "error": "成长档案标识无效"}, status_code=400)
+        - 不带 scope → ``view="overview"``：跨会话概览（scope 列表 + 聚合计数）
+        - 带 scope   → ``view="scope"``  ：单个会话的派生状态
+
+        两条 growth 兄弟路由（events / diary）都强制 scope 必填，这里允许缺省
+        是**有意**的：概览页需要一次拿到全部会话列表。契约写在响应里，调用方
+        不必再靠「参数有没有出现」猜当前是哪一种视图。
+        """
+        from astrbot.api.web import json_response, request
+
+        scope, scope_error = _parse_growth_scope(request.query, required=False)
+        if scope_error:
+            return json_response({"ok": False, "error": scope_error}, status_code=400)
         try:
             import asyncio
             state = await asyncio.to_thread(self.plugin.web_growth_state, scope)
-        except Exception:
-            return json_response({"ok": False, "error": "成长档案读取失败"}, status_code=503)
-        return json_response({"ok": True, "state": state})
+        except Exception as exc:  # noqa: BLE001
+            return _growth_service_error("成长档案读取失败", exc)
+        return json_response(
+            {
+                "ok": True,
+                "view": "scope" if scope else "overview",
+                "scope_id": scope,
+                "state": state,
+            }
+        )
 
     async def get_growth_events(self) -> Any:
         from astrbot.api.web import json_response, request
-        from humanizer_core.growth_engine import is_scope_id
 
-        scope = request.query.get("scope", "") or ""
-        raw_limit = request.query.get("limit", "50")
-        if not isinstance(scope, str) or not scope or not is_scope_id(scope):
-            # Events are always scoped to one explicit conversation hash; an
-            # empty scope must not look like a valid empty result.
-            return json_response({"ok": False, "error": "需要有效的成长档案标识"}, status_code=400)
-        try:
-            if not isinstance(raw_limit, str) or len(raw_limit) > 3 or not raw_limit.isdecimal():
-                raise ValueError
-            limit = int(raw_limit)
-            if not 1 <= limit <= 100:
-                raise ValueError
-        except (ValueError, TypeError):
-            return json_response({"ok": False, "error": "limit 须为 1 至 100 的整数"}, status_code=400)
+        # Events are always scoped to one explicit conversation hash; an
+        # empty scope must not look like a valid empty result.
+        scope, scope_error = _parse_growth_scope(request.query, required=True)
+        if scope_error:
+            return json_response({"ok": False, "error": scope_error}, status_code=400)
+        limit, limit_error = _parse_int_query(
+            request.query.get("limit", "50"), default=50, minimum=1, maximum=100
+        )
+        if limit_error:
+            return json_response(
+                {"ok": False, "error": f"limit {limit_error}"}, status_code=400
+            )
         try:
             import asyncio
             rows = await asyncio.to_thread(self.plugin.web_growth_events, scope, limit)
-        except Exception:
-            return json_response({"ok": False, "error": "成长记录读取失败"}, status_code=503)
-        return json_response({"ok": True, "events": rows})
+        except Exception as exc:  # noqa: BLE001
+            return _growth_service_error("成长记录读取失败", exc)
+        return json_response({"ok": True, "scope_id": scope, "events": rows})
 
     async def get_growth_diary(self) -> Any:
         """只读成长日记（事实版）：按天/小时聚合已有元数据，不保存正文。"""
         from astrbot.api.web import json_response, request
-        from humanizer_core.growth_engine import is_scope_id
 
-        scope = request.query.get("scope", "") or ""
-        if not isinstance(scope, str) or not scope or not is_scope_id(scope):
-            return json_response({"ok": False, "error": "需要有效的成长档案标识"}, status_code=400)
-        try:
-            raw_days = request.query.get("days", "7")
-            if not isinstance(raw_days, str) or len(raw_days) > 2 or not raw_days.isdecimal():
-                raise ValueError
-            days = int(raw_days)
-            if not 1 <= days <= 30:
-                raise ValueError
-        except (ValueError, TypeError):
-            return json_response({"ok": False, "error": "days 须为 1 至 30 的整数"}, status_code=400)
-        try:
-            raw_tz = request.query.get("tz_offset_minutes", "0")
-            if not isinstance(raw_tz, str) or len(raw_tz) > 5:
-                raise ValueError
-            tz_offset = int(raw_tz)
-            if not -840 <= tz_offset <= 840:
-                raise ValueError
-        except (ValueError, TypeError):
-            return json_response({"ok": False, "error": "tz_offset_minutes 须为 -840 至 840 的整数"}, status_code=400)
+        scope, scope_error = _parse_growth_scope(request.query, required=True)
+        if scope_error:
+            return json_response({"ok": False, "error": scope_error}, status_code=400)
+        days, days_error = _parse_int_query(
+            request.query.get("days", "7"), default=7, minimum=1, maximum=30
+        )
+        if days_error:
+            return json_response(
+                {"ok": False, "error": f"days {days_error}"}, status_code=400
+            )
+        tz_offset, tz_error = _parse_int_query(
+            request.query.get("tz_offset_minutes", "0"),
+            default=0,
+            minimum=-840,
+            maximum=840,
+        )
+        if tz_error:
+            return json_response(
+                {"ok": False, "error": f"tz_offset_minutes {tz_error}"},
+                status_code=400,
+            )
         try:
             import asyncio
             diary = await asyncio.to_thread(
                 self.plugin.web_growth_diary, scope, days, tz_offset
             )
-        except Exception:
-            return json_response({"ok": False, "error": "成长日记读取失败"}, status_code=503)
-        return json_response({"ok": True, "diary": diary})
+        except Exception as exc:  # noqa: BLE001
+            return _growth_service_error("成长日记读取失败", exc)
+        return json_response({"ok": True, "scope_id": scope, "diary": diary})
+
+    # ------------------------------------------------------------------
+    # 会话历史（记录回看）
+    # ------------------------------------------------------------------
 
     async def list_sessions(self) -> Any:
         from astrbot.api.web import json_response
@@ -824,7 +1004,7 @@ class HumanizerWebAPI:
         try:
             sessions = await self._enumerate_sessions()
         except Exception as e:  # noqa: BLE001
-            return json_response({"ok": False, "error": f"会话枚举失败: {e}"}, status_code=500)
+            return _server_error("会话枚举失败", e)  # v4.3.1(S7)
         return json_response({"ok": True, "sessions": sessions})
 
     async def get_session_history(self) -> Any:
@@ -839,7 +1019,7 @@ class HumanizerWebAPI:
         try:
             messages = await self._read_session_history(umo)
         except Exception as e:  # noqa: BLE001
-            return json_response({"ok": False, "error": f"会话读取失败: {e}"}, status_code=500)
+            return _server_error("会话读取失败", e)  # v4.3.1(S7)
         return json_response({"ok": True, "umo": umo, "messages": messages})
 
     async def _enumerate_sessions(self) -> list[dict[str, Any]]:
@@ -902,8 +1082,10 @@ class HumanizerWebAPI:
             payload = await request.json() or {}
         except Exception:  # noqa: BLE001
             return json_response({"ok": False, "error": "请求体不是有效 JSON"}, status_code=400)
+        # v4.3.2（P3）：truthy 非对象 JSON（数组/字符串/数字）此前在 payload.get
+        # 抛未捕获 AttributeError→500；补守卫返回 400（对齐 post_rules）。
         if not isinstance(payload, dict):
-            return json_response({"ok": False, "error": "请求体必须是对象"}, status_code=400)
+            return json_response({"ok": False, "error": "请求体必须是 JSON 对象"}, status_code=400)
         ok, err = self.plugin.web_rules_apply(str(payload.get("action", "")), payload)
         result = {"ok": ok, "rules": self.plugin.web_rules_list()}
         if err:
@@ -927,9 +1109,7 @@ class HumanizerWebAPI:
         try:
             stats = self.plugin.reset_stats()
         except Exception as e:  # noqa: BLE001
-            return json_response(
-                {"ok": False, "error": f"重置统计失败: {e}"}, status_code=500
-            )
+            return _server_error("重置统计失败", e)  # v4.3.1(S7)
         return json_response({"ok": True, "stats": stats})
 
     async def get_dashboard(self) -> Any:
@@ -964,6 +1144,22 @@ def _log_info(msg: str) -> None:
         logger.info(f"[Humanizer] {msg}")
     except Exception:  # noqa: BLE001
         pass
+
+
+def _server_error(context: str, exc: Exception, status_code: int = 500) -> Any:
+    """v4.3.1(S7)：异常详情只进服务端日志，客户端返回通用文案。
+
+    此前各 except 分支把 f"…{e}" 直返客户端，可能泄露内部路径/实现细节；
+    现统一为「上下文 + 重试提示」，原始异常经 _log_warn 记录供排障。
+    有意的 400 参数校验文案（静态字符串）不经过本函数。
+    """
+    from astrbot.api.web import json_response
+
+    _log_warn(f"{context}: {exc}")
+    return json_response(
+        {"ok": False, "error": f"{context}，请稍后重试（详情见服务端日志）"},
+        status_code=status_code,
+    )
 
 
 async def _collect_dynamic_options(plugin) -> dict[str, Any]:

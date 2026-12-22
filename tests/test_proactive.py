@@ -602,7 +602,12 @@ class TestParseProactiveState(unittest.TestCase):
     """v2.2.0：状态文件 v2 格式解析与旧扁平迁移。"""
 
     def test_old_flat_format_migrates(self):
-        """≤v2.1.2 扁平 {umo: ts}：进 triggers，计数 0、last_user_ts 空。"""
+        """≤v2.1.2 扁平 {umo: ts}：进 triggers，计数 0。
+
+        v4.3.1（A7）修正预期：last_user_ts 以 triggers 时间戳回填（旧断言
+        钉的是「last_user_ts 空」的 bug 行为——prune 按 0 哨兵判过期，
+        迁移会话首个 tick 被全回收）。
+        """
         data = {
             "aiocqhttp:FriendMessage:123": 1724225400.5,
             "webchat:FriendMessage:abc": 1724226000,
@@ -613,7 +618,7 @@ class TestParseProactiveState(unittest.TestCase):
             triggers["aiocqhttp:FriendMessage:123"], 1724225400.5
         )
         self.assertEqual(unanswered, {})
-        self.assertEqual(last_user_ts, {})
+        self.assertEqual(last_user_ts, triggers)
 
     def test_v2_format_roundtrip(self):
         data = {

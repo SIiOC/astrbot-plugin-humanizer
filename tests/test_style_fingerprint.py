@@ -107,12 +107,24 @@ class TestFingerprint(unittest.TestCase):
         ex = select_exemplars(texts, fp)
         self.assertTrue(any(("……" in x) or ("啊" in x) for x in ex))
 
-    def test_prompt_has_hard_style_quotas(self):
+    def test_prompt_has_no_hard_quotas(self):
+        """v4.3.7（R7-D）：三条硬配额全部移除，只保留统计口径。
+
+        旧断言要求「每 3 条回复至少 1 条少于 10 字」「每 2 条至少 1 条带语气词」，
+        但它们与上方统计行自相矛盾（短句配额 33% vs 统计 16%，差 17.4 个百分点；
+        语气词配额 50% vs 统计 47%）。v4.3.5 给省略号删配额时已写明原因是
+        「模型会过度补偿」，本批把同类缺陷一并清掉。
+        """
         prompt = fingerprint_prompt(compute_fingerprint(_texts(40)))
         self.assertIn("硬性表达习惯", prompt)
-        self.assertIn("每 3 条回复至少 1 条少于 10 字", prompt)
-        self.assertIn("每 2 条至少 1 条带语气词", prompt)
-        self.assertIn("每 2–3 条至少 1 条用「……」", prompt)
+        # 三条硬配额都不得出现
+        self.assertNotIn("每 3 条回复至少 1 条少于 10 字", prompt)
+        self.assertNotIn("每 2 条至少 1 条带语气词", prompt)
+        self.assertNotIn("每 2–3 条至少 1 条用「……」", prompt)
+        # 改为「按统计比例自然出现」的软性表述
+        self.assertIn("按上面的分位走", prompt)
+        self.assertIn("按上面的比例自然带出", prompt)
+        self.assertIn("不要堆", prompt)
 
     def test_exemplar_prompt_rendered(self):
         prompt = exemplar_prompt(["嗯", "今天好累啊……"])

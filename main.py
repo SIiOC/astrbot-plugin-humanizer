@@ -80,6 +80,7 @@ from humanizer_core import (
     is_blank,
 )
 from humanizer_core.config_migrate import (
+    merge_legacy_raw,
     migrate_flat_to_groups,
     migrate_group_merges,
     migrate_proactive_key_names,
@@ -151,6 +152,7 @@ from humanizer_core.typing import (
     segment_gap,
     settle_delay,
 )
+from humanizer_core.typing_presence import TypingPresence
 from humanizer_core.time_flow import (
     LifeState,
     TimelineEntry,
@@ -173,6 +175,7 @@ from humanizer_core.time_flow import (
     RHYTHM_DIRECTIVES,
     render_last_chat_line,
     select_current_slot,
+    STATE_OWNERSHIP_GUARD,
 )
 from humanizer_core.proactive import (
     ProactiveInFlightGuard,
@@ -180,9 +183,11 @@ from humanizer_core.proactive import (
     build_proactive_prompt,
     current_time_block,
     extract_last_messages,
+    explain_greeting_rejection,
     in_active_window,
     in_quiet,
     is_plausible_greeting,
+    looks_like_model_error,
     next_active_start,
     next_quiet_end,
     normalize_allowlist,
@@ -258,9 +263,19 @@ from services.proactive_state import ProactiveState
 # 尝试导入官方 Agent Pipeline API（用于主动消息走完整管线，使其他插件的
 # on_llm_request 上下文注入对主动消息生效）。
 # 旧版本框架缺少这些 API 时自动降级到轻量路径（llm_generate + send_message）。
+#
+# v4.3.12（宿主 v4.30+ 适配）：
+# - AstrBot v4.30+ 将主 Agent 构建器迁移到 `astrbot.core.astr_agent_runtime.main_agent`，
+#   唤醒事件迁移到 `astrbot.core.platform.agent_wakeup_event.AgentWakeupEvent`。
+#   升级残留的旧 `astrbot/core/astr_main_agent.py`（已废弃）仍按 ≤4.29 的 4 参数签名调用
+#   `persona_mgr.resolve_selected_persona`，在 4.30+ 上必抛 TypeError 导致管线熔断。
+# - 这里按「v4.30+ 新运行时优先 → ≤4.29 旧路径兜底」顺序导入，不再通过 monkey-patch
+#   `astr_agent_context` 强行复活损坏的旧 `astr_main_agent.py`。
+_AGENT_PIPELINE_IMPORT_ERROR = ""
+_AGENT_PIPELINE_API = ""
+AgentWakeupEvent = None
+CronMessageEvent = None
 try:
-    from astrbot.core.cron.events import CronMessageEvent
-    from astrbot.core.astr_main_agent import build_main_agent, MainAgentBuildConfig
     from astrbot.core.platform.platform_metadata import PlatformMetadata
     from astrbot.core.platform.message_session import MessageSession
     from astrbot.core.pipeline.context_utils import call_event_hook
@@ -270,9 +285,30 @@ try:
     from astrbot.core.star.star_handler import EventType
     from astrbot.core.message.message_event_result import ResultContentType
 
-    HAS_AGENT_PIPELINE = True
-except ImportError:
+    try:
+        from astrbot.core.astr_agent_runtime.main_agent import (
+            build_main_agent,
+            MainAgentBuildConfig,
+        )
+        from astrbot.core.platform.agent_wakeup_event import AgentWakeupEvent
+
+        HAS_AGENT_PIPELINE = True
+        _AGENT_PIPELINE_API = "v430"
+    except ImportError:
+        from astrbot.core.cron.events import CronMessageEvent
+        from astrbot.core.astr_main_agent import (
+            build_main_agent,
+            MainAgentBuildConfig,
+        )
+
+        HAS_AGENT_PIPELINE = True
+        _AGENT_PIPELINE_API = "legacy"
+except ImportError as _pipeline_err:  # noqa: BLE001
     HAS_AGENT_PIPELINE = False
+    _AGENT_PIPELINE_API = ""
+    _AGENT_PIPELINE_IMPORT_ERROR = (
+        f"{type(_pipeline_err).__name__}: {_pipeline_err}"
+    )
 
 # 新消息模型（用于把主动消息写回会话历史；旧版本框架用 dict 降级）
 try:
@@ -322,6 +358,55 @@ _TIME_FLUSH_INTERVAL = 30  # 活动时间落盘间隔（秒）
 _COLLEAGUE_INPUT_MAX_BYTES = 1024 * 1024
 _GAP_GRANULARITY_VALUES = ("coarse", "mixed", "precise")
 
+# ---------------------------------------------------------------------------
+# v4.3.1（F1）：原始配置 import 期捕获。
+# 宿主 star_manager 先导入插件模块（star/star_manager.py:1135）、后创建
+# AstrBotConfig（:1167）——check_config_integrity 会剥离 schema 外的旧扁平
+# 键/旧组并立即落盘（core/config/astrbot_config.py:113/262-278），__init__
+# 拿到的配置已无旧键，migrate_* 链恒为空操作。因此在模块 import 期（早于
+# 宿主创建 AstrBotConfig）guarded 读取原始配置 JSON 存入模块级私有 stash，
+# __init__ 消费后经 merge_legacy_raw 注回旧键再走既有迁移链。
+# 捕获/消费全程 try-except，失败仅 debug 日志，绝不影响插件加载。
+# ---------------------------------------------------------------------------
+_RAW_CONFIG_STASH: dict | None = None
+
+
+def _capture_raw_config_stash() -> None:
+    """读取原始插件配置文件入 stash（guarded，失败仅 debug）。
+
+    根解析：ASTRBOT_ROOT 环境变量 → astrbot 包位置（<root>/astrbot/__init__.py
+    的上两级）。文件不存在/非法 JSON/非 dict 时静默跳过。
+    """
+    global _RAW_CONFIG_STASH
+    try:
+        root = str(os.environ.get("ASTRBOT_ROOT") or "").strip()
+        if not root:
+            import astrbot
+
+            root = os.path.dirname(
+                os.path.dirname(os.path.abspath(astrbot.__file__))
+            )
+        path = os.path.join(
+            root, "data", "config", "astrbot_plugin_wanna_be_human_config.json"
+        )
+        with open(path, encoding="utf-8-sig") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            _RAW_CONFIG_STASH = data
+    except Exception as e:  # noqa: BLE001
+        logger.debug(f"[Humanizer] 原始配置捕获失败(忽略): {e}")
+
+
+def _consume_raw_config_stash() -> dict | None:
+    """取出并清空 stash（消费后清空，防同进程二次实例化重复合并）。"""
+    global _RAW_CONFIG_STASH
+    raw = _RAW_CONFIG_STASH
+    _RAW_CONFIG_STASH = None
+    return raw
+
+
+_capture_raw_config_stash()
+
 
 def _plain_chain(text: str):
     """把纯文本包装成 MessageChain（框架 event.send 只认消息链，v3.6.0 审查修复）。
@@ -336,12 +421,44 @@ def _plain_chain(text: str):
     return MessageChain([Plain(text)])
 
 
+def _emotion_state_getter(plugin, key, default=None):
+    """v4.3.2（P1-2）/ v4.3.3（R6-O2）：注入 ProactiveState 的情绪配置读取端口。
+
+    按 ``default`` 的类型分派档位读取，而不是维护键白名单——新增情绪键时
+    无需同步修改这里：
+      - bool 默认值 → ``_emo_flag``（人格/档位覆盖）
+      - 数值默认值 → ``_emo_num``（档位数值覆盖）
+      - 其余       → ``_emo``（裸读）
+    v4.3.2 曾用键白名单（emotion_enable/emotion_cold_war/emotion_reunion_inject），
+    会让 state 侧在 clingy/full 预设下读回裸值 False、与 prompt 侧（``_emo_flag``
+    为 True）不一致 → prune 不扩保留窗、cold_withdraw 恒 False。
+    """
+    if isinstance(default, bool):
+        return plugin._emo_flag(key, default)
+    if isinstance(default, (int, float)):
+        return plugin._emo_num(key, default, type(default))
+    return plugin._emo(key, default)
+
+
 class HumanizerPlugin(Star):
     """让对话更像真人：生成前注入人类对话风格，生成后去除 AI 痕迹。"""
 
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
         self.config = config
+        # v4.3.1（F1）：先消费 import 期捕获的原始配置——宿主已把 schema 外
+        # 旧键剥离并落盘，这里把旧键注回缺失处再走既有迁移链，恢复跳级升级
+        # 用户的自定义设置。消费后 stash 清空，同进程二次实例化不重复合并；
+        # 失败仅 debug 日志，不影响加载。
+        try:
+            _raw_legacy = _consume_raw_config_stash()
+            if _raw_legacy is not None and merge_legacy_raw(self.config, _raw_legacy):
+                self.config.save_config()
+                logger.info(
+                    "[Humanizer] 已恢复并迁移被宿主剥离的旧配置键（v4.3.1 F1）"
+                )
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"[Humanizer] 旧配置恢复失败(忽略): {e}")
         # 配置结构迁移：v1.3.0 起配置为 humanize/proactive 两个分组，
         # 旧版扁平结构在此迁移（保留用户设置），迁移后立即保存。
         try:
@@ -407,13 +524,33 @@ class HumanizerPlugin(Star):
         # 共享的落盘触发器（bool 无法跨对象共享引用），故不入状态服务。
         self._state_dirty = False
         # v4.0 Phase 6：主动消息状态容器（load/save + 五个字典持有）
-        self._proactive_state = ProactiveState(
+        # v4.3.1（A3）：情绪三键（emotion_enable/emotion_cold_war/
+        # cold_war_thresholds_days）属 emotion 组，经 proactive 组 getter
+        # 读取恒回落默认（cold_withdraw 恒 False）。按契约注入 _emo getter：
+        # ProactiveState(..., emotion_config_getter=(key, default=None)->Any)。
+        # 签名探测守卫：该参数由感知模块轨新增，未就位（含热重载时 services
+        # 子模块仍为旧缓存——_purge_own_submodules 不清 services）时不传，
+        # 保持向后兼容；参数就位后自动生效。
+        _proactive_kwargs = dict(
             state_file=self._state_file,
             config_getter=lambda key, default=None: self._p(key, default),
             logger=logger,
             # 情绪喂点端口：sulky 递增 + 封顶 + 写回（沿用 main 既有情绪栈）
             sulky_feed=self._feed_sulky_emotion,
         )
+        try:
+            if "emotion_config_getter" in inspect.signature(
+                ProactiveState.__init__
+            ).parameters:
+                # v4.3.2（P1-2）：bool 档位键走 _emo_flag，state/prompt 两侧同源。
+                _proactive_kwargs["emotion_config_getter"] = (
+                    lambda key, default=None: _emotion_state_getter(
+                        self, key, default
+                    )
+                )
+        except (TypeError, ValueError):  # 签名不可解析时按旧契约构造
+            pass
+        self._proactive_state = ProactiveState(**_proactive_kwargs)
         # legacy 属性绑定到容器持有的**同一 dict 对象**（非副本），
         # 现有 hook/命令/调度循环的读写与持久化天然一致。
         self._next_trigger_ts = self._proactive_state.triggers
@@ -525,6 +662,13 @@ class HumanizerPlugin(Star):
         # 正在主动聊天中的会话集合（umo）：热重载瞬间新老实例并存时，
         # 防止同一会话被两个循环实例并发触发各发一条；正常单实例顺序执行下不会命中。
         self._proactive_inflight = ProactiveInFlightGuard()
+        # v4.3.9（R8 复查）：Pipeline 结构性不可用的熔断标记（空串=未熔断）。
+        # 见 `_proactive_chat` 里 pipeline 异常分支的说明。
+        self._pipeline_broken = ""
+        # v4.3.12：缓存入站事件观测到的真实 OneBot self_id（按 umo 与 platform_id），
+        # 供主动消息在 aiocqhttp 平台上显式路由（多连接时不再缺 self_id 抛 ApiNotAvailable）。
+        self._umo_self_ids: dict[str, str] = {}
+        self._platform_self_ids: dict[str, str] = {}
         # v3.2：私聊消息防抖（并入自独立插件 astrbot_plugin_chat_debounce）。
         # 事件流：输入状态/撤回 → 私聊校验 → 解析 → 指令中断 → 空内容吸收
         # → 核心防抖 → 结算重构（见 _debounce_handler）。引擎参数由
@@ -632,6 +776,9 @@ class HumanizerPlugin(Star):
             ttl=float(self._group_num("style", "retrieve_cache_ttl", 60.0) or 60.0),
         )
         self._bg_tasks = TaskRegistry()
+        # v4.3.0：QQ「对方正在输入…」——模型生成/打字延迟期间持续补发，
+        # 发送完成即停（仅私聊 + aiocqhttp 平台；详见 typing_presence）。
+        self._typing_presence = TypingPresence()
         # v4.0 Phase 4：KB 生命周期服务装配。旧属性随后指向服务持有的同一
         # dict/set，兼容现有 hook/命令与 AST 入口；业务编排逐步移出 main。
         self._kb_service = KBService(
@@ -1267,6 +1414,14 @@ class HumanizerPlugin(Star):
         新框架用 after_message_sent；旧框架（无该过滤器）降级为空装饰器，
         由 on_llm_response 分支兜底记账。
         """
+        # v4.3.0：消息已发出，停止「对方正在输入…」刷新（仅停本会话的）。
+        # v4.3.1（W1/W4）：改用 stop_for 严格会话匹配——与 start 的 umo
+        # 口径统一；空 umo 不再通配停任意会话（stop_for 空 key 不匹配）。
+        try:
+            _presence_umo = getattr(event, "unified_msg_origin", "") or ""
+            await self._typing_presence.stop_for(_presence_umo)
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"[TypingPresence] 发送后停止异常(忽略): {e}")
         try:
             if event is None:
                 return
@@ -1550,6 +1705,19 @@ class HumanizerPlugin(Star):
             except RuntimeError:
                 # 极端情况下事件循环仍不可用，静默放弃（terminate 兜底）
                 self._proactive_task = None
+        # v4.3.9（R8-B）：Pipeline 降级必须可见。此前静默降级导致生产上
+        # 「主动消息走轻量路径」这件事完全不可见，v4.3.7 针对 pipeline 路径的
+        # `role=="err"` 修复因此从未被执行（实测 2026-12-10 全天 pipeline start 0 次）。
+        if not HAS_AGENT_PIPELINE:
+            logger.warning(
+                "[Humanizer] Agent Pipeline 不可用（%s）：主动消息将走轻量路径，"
+                "其他插件对主动消息的 on_llm_request 注入（记忆/风格等）不会生效。",
+                _AGENT_PIPELINE_IMPORT_ERROR or "unknown ImportError",
+            )
+        elif _AGENT_PIPELINE_IMPORT_ERROR:
+            logger.info(
+                "[Humanizer] Agent Pipeline 已启用（%s）。", _AGENT_PIPELINE_IMPORT_ERROR
+            )
         if self._style_task is None:
             try:
                 # 不 await：_startup_tasks 内含 LLM 提炼，阻塞会拖慢整个启动
@@ -1763,6 +1931,7 @@ class HumanizerPlugin(Star):
         umo = getattr(event, "unified_msg_origin", None) or ""
         if not umo:
             return
+        self._remember_event_self_id(umo, event)
         # 群聊过滤：默认仅私聊触发主动聊天（群内任何成员发言都会刷新计时器，
         # 群沉默后机器人主动插话容易打扰大家）；proactive_track_groups 开启才跟踪群聊。
         if not self._p("proactive_track_groups", False) and self._is_group_event(event, umo):
@@ -1894,6 +2063,14 @@ class HumanizerPlugin(Star):
                         self._p("proactive_session_allowlist")
                     )
                     for umo, next_ts in list(self._next_trigger_ts.items()):
+                        # v4.3.9（R8-B P1-1）：tick 顶部的 now_ts/now_dt/in_active
+                        # 到这里可能已陈旧——同一 tick 内前一个会话的生成+发送
+                        # 最长约 100 秒，会把后续会话推过勿扰/活跃窗边界，而判定
+                        # 仍用旧时钟（live 因白名单只剩 1 个会话未暴露）。
+                        # 每会话重取一次，成本可忽略。
+                        now_ts = time.time()
+                        now_dt = datetime.now()
+                        in_active = in_active_window(now_dt, active_spec)
                         # v3.2 白名单闸门放在到期判断之前：白名单一旦配置，其外
                         # 会话的既有条目（含未到期的）在当前 tick 即被清空——否则
                         # 条目会挂着倒计时直到原定到期时刻，主动聊天页显示误导性
@@ -1971,6 +2148,10 @@ class HumanizerPlugin(Star):
                         self._p("proactive_followup_enable", False)
                     ):
                         for umo, fu in list(self._proactive_followups.items()):
+                            # v4.3.9（R8-B P1-1）：同常规循环，追问分支也要重取时钟。
+                            now_ts = time.time()
+                            now_dt = datetime.now()
+                            in_active = in_active_window(now_dt, active_spec)
                             armed_ts = float(fu.get("armed_ts") or 0.0)
                             if self._last_user_ts.get(umo, 0.0) >= armed_ts:
                                 self._proactive_state.drop_followup(umo)
@@ -1982,16 +2163,22 @@ class HumanizerPlugin(Star):
                                 continue
                             if now_ts < float(fu.get("due_ts") or 0.0):
                                 continue
-                            if in_quiet(now_dt, quiet):
+                            if in_quiet(now_dt, quiet) or not in_active:
                                 # 免打扰内到期：与常规触发同策略，压到免打扰
                                 # 结束 + 宽限再碰（追问不豁免勿扰）。
+                                # v4.3.1（A4）：补活跃时段白名单判定（对照常规
+                                # 分支）——追问同样不豁免活跃窗，窗外到期重排
+                                # 到下一次进入活跃窗的起点 + 宽限。
                                 grace = max(
                                     self._p_int(
                                         "proactive_quiet_grace_minutes", 5
                                     ),
                                     0,
                                 )
-                                q_end = next_quiet_end(now_dt, quiet)
+                                if in_quiet(now_dt, quiet):
+                                    q_end = next_quiet_end(now_dt, quiet)
+                                else:
+                                    q_end = next_active_start(now_dt, active_spec)
                                 if q_end is not None:
                                     fu["due_ts"] = (
                                         q_end.timestamp() + max(grace * 60, 60)
@@ -2159,20 +2346,44 @@ class HumanizerPlugin(Star):
                 return False
 
             # 完整 Agent Pipeline 路径：使风格/记忆等插件注入生效
-            if HAS_AGENT_PIPELINE:
+            # v4.3.9（R8）：已熔断则直接跳过——避免每轮都花一次 build 再失败。
+            if HAS_AGENT_PIPELINE and not self._pipeline_broken:
+                _pipeline_run_state = {"llm_invoked": False}
                 try:
                     response_text, cron_event, conversation = (
-                        await self._generate_proactive_reply(umo, prompt)
+                        await self._generate_proactive_reply(
+                            umo, prompt, run_state=_pipeline_run_state
+                        )
                     )
                     if response_text:
                         # 发送前剥离残留思维链（推理模型可能把思考拼进 completion_text）
                         response_text = strip_reasoning_markers(response_text)
+                        # v4.3.4：模型/框架失败文本不是模型输出——此前它会被
+                        # 问候校验当成「非正常问候」丢弃，日志伪装成正常分支，
+                        # 真实故障（模型 400/审核拦截）被掩盖。命中即按失败计。
+                        if looks_like_model_error(response_text):
+                            logger.warning(
+                                f"[Humanizer] 主动消息生成失败（模型返回错误信息，"
+                                f"非正常内容），放弃本轮({umo}): "
+                                f"{response_text[:80]!r}"
+                            )
+                            self._bump_stats("proactive_failed")
+                            return False
                         # 问候合理性校验：若生成结果是内部推理/记录回顾（如
                         # "根据以往记录…我已回复…"），不是问候，放弃本次发送
-                        if not response_text or not is_plausible_greeting(response_text):
+                        # v4.3.9（R8-B P1-6）：带原因码 + 独立计数。此前 pipeline
+                        # 路径被拦不计任何计数、轻量路径记在 proactive_failed 里，
+                        # 导致「质检误杀多少条」完全不可观测，信号词误杀长期无感。
+                        _reject_reason, _reject_detail = explain_greeting_rejection(
+                            response_text
+                        )
+                        if _reject_reason:
                             logger.warning(
-                                f"[Humanizer] 主动消息非正常问候，放弃发送({umo}): {response_text[:50]!r}"
+                                f"[Humanizer] 主动消息被质检拦下"
+                                f"({_reject_reason}:{_reject_detail})，放弃发送({umo}): "
+                                f"{response_text[:50]!r}"
                             )
+                            self._bump_stats("proactive_greeting_rejected")
                             return False
                         # v4.1.9：与轻量回退路径共用同一去痕入口，保证主动消息
                         # 是否清理只取决于润色开关/最小长度，而不取决于走哪条路径
@@ -2212,12 +2423,13 @@ class HumanizerPlugin(Star):
                         # 避免"生成了但没发出去"的静默丢失（兜底也失败才放弃）。
                         _fallback_ok = False
                         try:
-                            _fallback_ok = await self.context.send_message(
+                            _fallback_ok = await self._send_proactive_chain(
                                 umo, MessageChain().message(response_text)
                             )
                         except Exception as e2:  # noqa: BLE001
                             logger.warning(
-                                f"[Humanizer] 主动消息兜底直发异常({umo}): {e2}"
+                                f"[Humanizer] 主动消息兜底直发异常({umo}): "
+                                f"{type(e2).__name__}: {e2}{self._aiocqhttp_diag_suffix(umo, e2)}"
                             )
                         if _fallback_ok:
                             await self._save_proactive_history(
@@ -2247,11 +2459,45 @@ class HumanizerPlugin(Star):
                 except Exception as e:  # noqa: BLE001
                     # v2.9.4 诊断加固：exc_info 打印完整堆栈——"cannot reuse already
                     # awaited coroutine" 类错误的真凶协程名直接出现在堆栈底部
-                    logger.warning(
-                        f"[Humanizer] 主动聊天 pipeline 失败，回退轻量路径: {e}",
-                        exc_info=True,
+                    #
+                    # v4.3.9（R8 复查）：pipeline 路径失败要熔断。实测 2026-12-11
+                    # 六次 pipeline start 全部失败回退（根因在框架侧：
+                    # `persona_mgr.py:124` 的 resolve_selected_persona 已改新签名，
+                    # 而旧模块 `astr_main_agent.py:590` 仍传 conversation_persona_id，
+                    # build_main_agent 一跑就 TypeError）。对这种「结构性不可用」
+                    # 反复重试只会浪费时间并刷噪声日志，因此首次失败后本进程内
+                    # 记一次熔断，后续直接走轻量路径；控制台仍可见熔断原因。
+                    _err_text = f"{type(e).__name__}: {e}"
+                    # v4.3.9（R8 审查修正）：只有**结构性**错误才熔断。
+                    # 首版把任何异常都当结构性不可用，一次网络抖动就会让 pipeline
+                    # 永久停用到下次进程重启——过激。这里按异常类型分档：
+                    #   TypeError/AttributeError/ImportError/KeyError → 接口不兼容或
+                    #     代码错配，重试必然复现，熔断；
+                    #   其它（超时/网络/模型错误）→ 瞬时，只记日志，下轮照常重试。
+                    _structural = isinstance(
+                        e, (TypeError, AttributeError, ImportError, KeyError)
                     )
-                    _pipeline_failed = True
+                    if _structural and not self._pipeline_broken:
+                        self._pipeline_broken = _err_text
+                        logger.warning(
+                            f"[Humanizer] 主动聊天 pipeline 结构性不可用，已熔断"
+                            f"（本进程内后续直接走轻量路径，不再重试）: {_err_text}",
+                            exc_info=True,
+                        )
+                    elif _structural:
+                        logger.debug(
+                            f"[Humanizer] pipeline 已熔断，跳过重试: {_err_text}"
+                        )
+                    else:
+                        logger.warning(
+                            f"[Humanizer] 主动聊天 pipeline 失败，回退轻量路径"
+                            f"（瞬时错误，下轮仍会重试）: {_err_text}",
+                            exc_info=True,
+                        )
+                    # v4.3.12：仅在模型已实际进入执行阶段（llm_invoked=True）时才触发
+                    # 防重复生成护栏；若在 build_main_agent 阶段就因接口不兼容/结构错误
+                    # 失败，尚未发生任何模型调用，本轮应直接顺延到轻量路径发送而非误跳过。
+                    _pipeline_failed = bool(_pipeline_run_state.get("llm_invoked", False))
 
             # v3.9.5：防重复生成护栏——pipeline 已实际运行（异常/超时）且无结果时，
             # 本轮不再轻量重生成（模型调用可能已计费，宁缺勿双倍）。
@@ -2323,11 +2569,27 @@ class HumanizerPlugin(Star):
             text = strip_reasoning_markers(str(text))
             if is_blank(text):
                 return False
-            # 问候合理性校验：非问候（内部推理/记录回顾）放弃发送
-            if not is_plausible_greeting(text):
+            text = str(text)
+            # v4.3.4：模型/框架失败文本（如 text_chat 在全部模型失败时返回的
+            # 错误串）不是模型输出。此前它径直进问候校验被丢弃，日志伪装成
+            # 「非正常问候」，真实故障被掩盖；短错误串还可能被直接发给用户。
+            if looks_like_model_error(text):
                 self._bump_stats("proactive_failed")
                 logger.warning(
-                    f"[Humanizer] 主动消息非正常问候，放弃发送({umo}): {text[:50]!r}"
+                    f"[Humanizer] 主动消息生成失败（模型返回错误信息，非正常内容），"
+                    f"放弃本轮({umo}): {text[:80]!r}"
+                )
+                return False
+            # 问候合理性校验：非问候（内部推理/记录回顾）放弃发送
+            # v4.3.9（R8-B P1-6）：与 pipeline 路径统一为原因码 + 独立计数
+            # （此前记为 proactive_failed，与真正的发送失败混在一起）。
+            _reject_reason, _reject_detail = explain_greeting_rejection(text)
+            if _reject_reason:
+                self._bump_stats("proactive_greeting_rejected")
+                logger.warning(
+                    f"[Humanizer] 主动消息被质检拦下"
+                    f"({_reject_reason}:{_reject_detail})，放弃发送({umo}): "
+                    f"{text[:50]!r}"
                 )
                 return False
             # v4.1.9：与 pipeline 路径共用同一去痕入口（此前此处无条件清理，
@@ -2339,7 +2601,7 @@ class HumanizerPlugin(Star):
             if self._proactive_send_aborted(umo, started_ts):
                 return False
             chain = MessageChain().message(cleaned)
-            ok = await self.context.send_message(umo, chain)
+            ok = await self._send_proactive_chain(umo, chain)
             if ok:
                 # 确认发送成功后写回历史（保持上下文连续）
                 await self._save_proactive_history(umo, cleaned)
@@ -2352,7 +2614,14 @@ class HumanizerPlugin(Star):
             self._bump_stats("proactive_failed")
             return False
         except Exception as e:  # noqa: BLE001
-            logger.warning(f"[Humanizer] 主动聊天失败({umo}): {e}", exc_info=True)
+            # v4.3.9（R8-B P2-2）：补异常类型。ApiNotAvailable 这类异常的
+            # str() 为空，旧日志只剩「主动聊天失败(...): 」，只能靠 traceback
+            # 才知道是什么错（2026-12-10 14:43 实测即此形态）。
+            logger.warning(
+                f"[Humanizer] 主动聊天失败({umo}): "
+                f"{type(e).__name__}: {e}{self._aiocqhttp_diag_suffix(umo, e)}",
+                exc_info=True,
+            )
             self._bump_stats("proactive_failed")
             return False
         finally:
@@ -2472,115 +2741,199 @@ class HumanizerPlugin(Star):
             return ""
 
     async def _generate_proactive_reply(
-        self, umo: str, prompt: str
+        self,
+        umo: str,
+        prompt: str,
+        *,
+        run_state: dict | None = None,
     ) -> tuple[str | None, object | None, object | None]:
-        """通过 CronMessageEvent + build_main_agent 走完整 Agent Pipeline 生成主动回复。
+        """通过 AgentWakeupEvent/CronMessageEvent + build_main_agent 走完整 Agent Pipeline 生成主动回复。
 
-        在 build 之后手动补发 OnLLMRequestEvent 钩子（build_main_agent 本身不触发
-        该事件），使其他插件的钩子（改 system_prompt / 写
-        extra_user_content_parts 等）的上下文注入对主动消息生效。
+        兼容两代宿主：
+        - AstrBot v4.30+：`astr_agent_runtime.main_agent.build_main_agent` +
+          `AgentWakeupEvent`，通过 `call_request_hook=True` 在 runner.reset 前自动派发
+          `OnLLMRequestEvent`，并脱离原生 `ConversationEventWriter` 防止未质检/未发送的
+          主动草稿提前落库（确认发送后再由 `_save_proactive_history` 统一写回）；
+        - AstrBot ≤4.29：`astr_main_agent.build_main_agent(apply_reset=False)` +
+          `CronMessageEvent`，build 后手动补发 `OnLLMRequestEvent` 再 await `reset_coro`。
 
         返回 (response_text, cron_event, conversation)；失败或无文本时
         conversation 为 None。
         """
         # v2.9.4 诊断指纹：确认运行进程加载的 pipeline 代码版本（排歧"旧进程跑旧码"）
         logger.debug(
-            "[Humanizer] pipeline start (rev=_purge_own_submodules-v1) "
+            f"[Humanizer] pipeline start (api={_AGENT_PIPELINE_API or 'unknown'}) "
             f"umo={umo[:40]}… prompt_len={len(prompt)}"
         )
         session = MessageSession.from_str(umo)
-        cron_event = CronMessageEvent(
-            context=self.context,
-            session=session,
-            message=prompt,
-            extras={"humanizer_proactive": True},
-        )
+        resolved_self_id = self._resolve_platform_self_id(umo) or "astrbot"
         # 主动场景禁用发消息工具：cron 平台元数据默认 support_proactive_message=True，
         # 会让 build_main_agent 注入 SendMessageToUserTool。模型偶发调用它直发一条后，
         # 插件还会用最终文本走 _send_via_stages 再发一次（框架去重仅在文本完全一致时
         # 生效），导致同一轮消息偶现双发。主动消息由插件统一发送，agent 只需生成文本，
         # 因此覆写为 False 移除该工具。发送阶段 _send_via_stages 会临时换回真实平台
         # meta，不影响实际投递。
-        if HAS_AGENT_PIPELINE:
+        cron_meta = PlatformMetadata(
+            name="cron",
+            description="CronJob",
+            id=session.platform_id,
+            support_proactive_message=False,
+        )
+        if AgentWakeupEvent is not None:
+            cron_event = AgentWakeupEvent(
+                context=self.context,
+                session=session,
+                platform_meta=cron_meta,
+                prompt=prompt,
+                source="plugin",
+                source_id="humanizer_proactive",
+            )
             try:
-                cron_event.platform_meta = PlatformMetadata(
-                    name="cron",
-                    description="CronJob",
-                    id=session.platform_id,
-                    support_proactive_message=False,
-                )
-            except Exception as e:  # noqa: BLE001
-                logger.debug(f"[Humanizer] 覆写主动事件平台元数据失败: {e}")
+                cron_event.message_obj.self_id = resolved_self_id
+            except Exception:  # noqa: BLE001
+                pass
+            cron_event.set_extra("humanizer_proactive", True)
+        else:
+            cron_event = CronMessageEvent(
+                context=self.context,
+                session=session,
+                message=prompt,
+                extras={"humanizer_proactive": True},
+                sender_id=resolved_self_id,
+            )
+            if HAS_AGENT_PIPELINE:
+                try:
+                    cron_event.platform_meta = cron_meta
+                except Exception as e:  # noqa: BLE001
+                    logger.debug(f"[Humanizer] 覆写主动事件平台元数据失败: {e}")
 
-        # 组装 MainAgentBuildConfig：从会话的 provider_settings 取用户配置，
-        # 其余用 AstrBot 默认值；仅传当前框架版本存在的字段（__dataclass_fields__ 过滤）。
+        # v4.3.12：包装合成事件的 send，使管线发送在 aiocqhttp 平台上也能显式携带 self_id
+        # （置于 OnLLMRequestEvent 之前，确保 growth.observe_delivery 与 _send_via_stages
+        # 的包装层都能正常看到 _has_send_oper 确认信号）。
+        _base_event_send = cron_event.send
+
+        async def _proactive_event_send(message):
+            if message is None:
+                return
+            routed = await self._send_aiocqhttp_with_self_id(umo, message)
+            if routed is True:
+                if isinstance(cron_event, AstrMessageEvent):
+                    await AstrMessageEvent.send(cron_event, message)
+                else:
+                    setattr(cron_event, "_has_send_oper", True)
+                return
+            return await _base_event_send(message)
+
+        cron_event.send = _proactive_event_send
+
+        # 组装 MainAgentBuildConfig：
+        # - v4.30+ 优先走官方 `MainAgentBuildConfig.from_config(astr_conf)` 读取新版
+        #   `agent.config.*` 与 `provider_settings`，再覆写主动消息专用开关；
+        # - ≤4.29 按 `__dataclass_fields__` 过滤构造，保持向下兼容。
         astr_conf = self.context.get_config(umo=umo)
-        provider_settings = astr_conf.get("provider_settings", {}) if astr_conf else {}
         config_fields = getattr(MainAgentBuildConfig, "__dataclass_fields__", {})
-        # 需要从会话配置读取的字段与默认值（其余字段交给框架默认）
-        _config_defaults: dict[str, object] = {
-            "tool_call_timeout": 120,
-            "tool_schema_mode": "full",
-            "sanitize_context_by_modalities": False,
-            "context_limit_reached_strategy": "truncate_by_turns",
-            "llm_compress_instruction": "",
-            "llm_compress_provider_id": "",
-            "max_context_length": -1,
-            "dequeue_context_length": 1,
-            "safety_mode_strategy": "system_prompt",
-            "computer_use_runtime": "local",
-            "max_quoted_fallback_images": 20,
-        }
-        config_kwargs = {
-            key: provider_settings.get(key, default)
-            for key, default in _config_defaults.items()
-            if key in config_fields
-        }
-        # 主动消息走流式=False + 关闭安全模式（与定时/主动场景一致，避免额外拦截）。
-        # v2.2.2：这三个字段也按 config_fields 过滤——部分框架版本
-        # MainAgentBuildConfig 缺这些字段时无条件传入会 TypeError，导致
-        # 主动消息静默降级轻量路径。
-        for _f, _v in (
-            ("streaming_response", False),
-            ("llm_safety_mode", False),
-            ("provider_settings", provider_settings),
-        ):
-            if _f in config_fields:
-                config_kwargs[_f] = _v
-        # 主动问候不需要定时/定时器工具（避免 agent 反复调工具跑满步骤）
-        if "add_cron_tools" in config_fields:
-            config_kwargs["add_cron_tools"] = False
-        if "timezone" in config_fields:
-            config_kwargs["timezone"] = astr_conf.get("timezone") if astr_conf else None
-        if "llm_compress_keep_recent_ratio" in config_fields:
-            config_kwargs["llm_compress_keep_recent_ratio"] = provider_settings.get(
-                "llm_compress_keep_recent_ratio", 0.15
+        if callable(getattr(MainAgentBuildConfig, "from_config", None)):
+            config = MainAgentBuildConfig.from_config(astr_conf or {})
+            for _f, _v in (
+                ("streaming_response", False),
+                ("llm_safety_mode", False),
+                ("add_cron_tools", False),
+                ("enable_message_delivery", False),
+                ("call_request_hook", True),
+            ):
+                if hasattr(config, _f):
+                    setattr(config, _f, _v)
+        else:
+            provider_settings = (
+                astr_conf.get("provider_settings", {}) if astr_conf else {}
             )
-        elif "llm_compress_keep_recent" in config_fields:
-            config_kwargs["llm_compress_keep_recent"] = provider_settings.get(
-                "llm_compress_keep_recent", 4
-            )
+            # 需要从会话配置读取的字段与默认值（其余字段交给框架默认）
+            _config_defaults: dict[str, object] = {
+                "tool_call_timeout": 120,
+                "tool_schema_mode": "full",
+                "sanitize_context_by_modalities": False,
+                "context_limit_reached_strategy": "truncate_by_turns",
+                "llm_compress_instruction": "",
+                "llm_compress_provider_id": "",
+                "max_context_length": -1,
+                "dequeue_context_length": 1,
+                "safety_mode_strategy": "system_prompt",
+                "computer_use_runtime": "local",
+                "max_quoted_fallback_images": 20,
+            }
+            config_kwargs = {
+                key: provider_settings.get(key, default)
+                for key, default in _config_defaults.items()
+                if key in config_fields
+            }
+            # 主动消息走流式=False + 关闭安全模式（与定时/主动场景一致，避免额外拦截）。
+            # v2.2.2：这三个字段也按 config_fields 过滤——部分框架版本
+            # MainAgentBuildConfig 缺这些字段时无条件传入会 TypeError，导致
+            # 主动消息静默降级轻量路径。
+            for _f, _v in (
+                ("streaming_response", False),
+                ("llm_safety_mode", False),
+                ("provider_settings", provider_settings),
+            ):
+                if _f in config_fields:
+                    config_kwargs[_f] = _v
+            # 主动问候不需要定时/定时器工具（避免 agent 反复调工具跑满步骤）
+            if "add_cron_tools" in config_fields:
+                config_kwargs["add_cron_tools"] = False
+            if "enable_message_delivery" in config_fields:
+                config_kwargs["enable_message_delivery"] = False
+            if "call_request_hook" in config_fields:
+                config_kwargs["call_request_hook"] = True
+            if "timezone" in config_fields:
+                config_kwargs["timezone"] = (
+                    astr_conf.get("timezone") if astr_conf else None
+                )
+            if "llm_compress_keep_recent_ratio" in config_fields:
+                config_kwargs["llm_compress_keep_recent_ratio"] = (
+                    provider_settings.get("llm_compress_keep_recent_ratio", 0.15)
+                )
+            elif "llm_compress_keep_recent" in config_fields:
+                config_kwargs["llm_compress_keep_recent"] = provider_settings.get(
+                    "llm_compress_keep_recent", 4
+                )
 
-        config = MainAgentBuildConfig(**config_kwargs)
+            config = MainAgentBuildConfig(**config_kwargs)
 
-        result = await build_main_agent(
-            event=cron_event,
-            plugin_context=self.context,
-            config=config,
-            provider=None,
-            req=None,
-            apply_reset=False,
+        try:
+            _build_params = inspect.signature(build_main_agent).parameters
+        except (TypeError, ValueError):
+            _build_params = {}
+        _supports_apply_reset = "apply_reset" in _build_params
+        build_kwargs: dict[str, object] = {
+            "event": cron_event,
+            "plugin_context": self.context,
+            "config": config,
+            "provider": None,
+            "req": None,
+        }
+        if _supports_apply_reset:
+            build_kwargs["apply_reset"] = False
+            # 旧版需要 build 后手动补发 OnLLMRequestEvent，避免重复派发
+            if hasattr(config, "call_request_hook"):
+                setattr(config, "call_request_hook", False)
+
+        result = await build_main_agent(**build_kwargs)
+        hook_already_called = (not _supports_apply_reset) and bool(
+            getattr(config, "call_request_hook", False)
         )
         if not result or not result.agent_runner:
+            if hook_already_called and getattr(
+                cron_event, "is_stopped", lambda: False
+            )():
+                logger.debug(f"[Humanizer] OnLLMRequestEvent 终止主动消息: {umo}")
+                setattr(cron_event, "_humanizer_terminated", True)
+                return None, cron_event, None
             logger.warning(f"[Humanizer] build_main_agent 返回空结果: {umo}")
             return None, cron_event, None
 
-        # 手动补发 OnLLMRequestEvent：其他插件的
-        # on_llm_request 上下文注入在此生效（build_main_agent 不触发该钩子）。
-        # v2.9.4 修复：此前 try/finally 在“未被钩子终止”的正常路径上也无条件
-        # close(reset_coro)，下方又 await 它——已关闭的协程二次 await 必报
-        # “cannot reuse already awaited coroutine”，导致 pipeline 路径 100% 失败、
-        # 长期静默回退轻量路径。现在只在确实不会消费它的提前退出分支里 close。
+        # 手动补发 OnLLMRequestEvent：仅在旧版 build_main_agent（未内置派发钩子）执行。
+        # v4.30+ 已在 build_main_agent 内通过 call_request_hook=True 于 runner.reset 之前
+        # 派发完毕，此处不得二次派发（否则触发重复计数/重复注入）。
         reset_coro = getattr(result, "reset_coro", None)
         reset_consumed = False
 
@@ -2589,32 +2942,58 @@ class HumanizerPlugin(Star):
             if reset_coro and not reset_consumed:
                 reset_coro.close()
 
-        try:
-            terminated = await call_event_hook(
-                cron_event, EventType.OnLLMRequestEvent, result.provider_request
-            )
-        except Exception:
-            _discard_reset()
-            raise
-        if terminated:
-            _discard_reset()
-            logger.debug(f"[Humanizer] OnLLMRequestEvent 终止主动消息: {umo}")
-            # 打终止标记：调用方据此放弃本轮（被其他插件终止的主动请求不应
-            # 再走轻量路径重新生成——终止语义优先于回退）。
-            setattr(cron_event, "_humanizer_terminated", True)
-            return None, cron_event, None
-
-        if reset_coro:
-            # 主流程唯一消费点：执行会话重置钩子。
+        if not hook_already_called:
             try:
-                await reset_coro
-            except Exception as e:  # noqa: BLE001
-                logger.warning(f"[Humanizer] 会话重置钩子执行失败（不影响本轮生成）: {e}")
-            reset_consumed = True
+                terminated = await call_event_hook(
+                    cron_event, EventType.OnLLMRequestEvent, result.provider_request
+                )
+            except Exception:
+                _discard_reset()
+                raise
+            if terminated:
+                _discard_reset()
+                logger.debug(f"[Humanizer] OnLLMRequestEvent 终止主动消息: {umo}")
+                # 打终止标记：调用方据此放弃本轮（被其他插件终止的主动请求不应
+                # 再走轻量路径重新生成——终止语义优先于回退）。
+                setattr(cron_event, "_humanizer_terminated", True)
+                return None, cron_event, None
+
+            if reset_coro:
+                # 主流程唯一消费点：执行会话重置钩子。
+                try:
+                    await reset_coro
+                except Exception as e:  # noqa: BLE001
+                    logger.warning(
+                        f"[Humanizer] 会话重置钩子执行失败（不影响本轮生成）: {e}"
+                    )
+                reset_consumed = True
 
         runner = result.agent_runner
+        # v4.3.12：脱离 v4.30+ 原生 ConversationEventWriter，避免 runner.step() 在质检/
+        # 插话判定/确认发送之前就把原始主动提示词或被拦截草稿直接 flush 进会话数据库，
+        # 造成历史污染或与 `_save_proactive_history` 重复写入。
+        conv_writer = getattr(result, "conversation_events", None)
+        if conv_writer is not None:
+            try:
+                conv_writer.closed = True
+            except Exception:  # noqa: BLE001
+                pass
+        if getattr(runner, "_conversation_event_sink", None) is not None:
+            try:
+                runner._conversation_event_sink = None
+            except Exception:  # noqa: BLE001
+                pass
+        _ctx_cfg = getattr(runner, "request_context_manager_config", None)
+        if getattr(_ctx_cfg, "request_event_emitter", None) is not None:
+            try:
+                _ctx_cfg.request_event_emitter = None
+            except Exception:  # noqa: BLE001
+                pass
+
         # 超时保护：模型挂起时 step_until_done 可能长时间阻塞；调度是单任务顺序执行，
         # 一个会话卡住会阻塞所有会话的主动聊天，必须加超时。
+        if run_state is not None:
+            run_state["llm_invoked"] = True
         try:
             await asyncio.wait_for(
                 self._drain_runner(runner), timeout=_PROACTIVE_AGENT_TIMEOUT
@@ -2631,6 +3010,23 @@ class HumanizerPlugin(Star):
         llm_resp = runner.get_final_llm_resp()
         if not llm_resp or not llm_resp.completion_text:
             logger.debug(f"[Humanizer] Agent 无文本响应: {umo}")
+            _discard_reset()
+            return None, cron_event, None
+
+        # v4.3.7（R7-P0）：优先读框架的结构化错误信号 role=="err"。
+        # 框架在模型全失败时把错误文案塞进 completion_text，role 标为 "err"
+        # （astrbot/core/agent/runners/tool_loop_agent_runner.py）。旧实现只靠
+        # 字符串黑名单，frameworks 换文案就漏网——实测
+        # `All available chat models are unavailable.`（42 字）既不在黑名单、
+        # 又因短于 80 字通过 is_plausible_greeting，会被当问候直接发给用户。
+        if str(getattr(llm_resp, "role", "") or "").strip().lower() == "err":
+            logger.warning(
+                f"[Humanizer] 主动消息模型返回错误响应(role=err)，已丢弃: "
+                f"{str(llm_resp.completion_text)[:120]!r} ({umo})"
+            )
+            self._bump_stats("proactive_model_error")
+            if cron_event is not None:
+                setattr(cron_event, "_humanizer_pipeline_failed", True)
             _discard_reset()
             return None, cron_event, None
 
@@ -2756,6 +3152,133 @@ class HumanizerPlugin(Star):
             return build_diary((), days=days, tz_offset_minutes=tz_offset_minutes)
         return growth.diary(scope_id, days, tz_offset_minutes)
 
+    def _remember_event_self_id(self, umo: str, event: object) -> None:
+        """缓存入站真实消息携带的 self_id，供多连接场景下主动消息精确路由。"""
+        try:
+            sid = str(
+                getattr(getattr(event, "message_obj", None), "self_id", "") or ""
+            ).strip()
+            if not sid or sid == "astrbot":
+                return
+            self._umo_self_ids[umo] = sid
+            platform_id = str(umo).split(":", 1)[0]
+            if platform_id:
+                self._platform_self_ids[platform_id] = sid
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _resolve_platform_self_id(self, umo: str) -> str:
+        """解析该会话应使用的 OneBot `self_id`（v4.3.12 增强）。
+
+        背景：aiocqhttp 的 `WebSocketReverseApi.call_action` 选路规则是
+        ①显式 `self_id` → ②事件上下文 `event_ws` → ③**仅当只有 1 个反向
+        WS 连接**时兜底。框架 `AiocqhttpAdapter.send_by_session` 传 `event=None`，
+        导致 `send_private_msg` / `send_group_msg` 从不带 `self_id`，多连接时必抛
+        `ApiNotAvailable`。
+
+        解析顺序：
+        1. 该 umo 历史上入站事件观测到的真实 `self_id`（在活跃连接表中时最权威）；
+        2. 同 platform_id 最近观测到的 `self_id`（在活跃连接表中）；
+        3. 该平台 `bot._wsr_api_clients` 仅有 1 个连接时取该唯一键；
+        4. `platform.meta().id` 恰好匹配连接键时采用；
+        5. 均无活跃连接但存在历史缓存时返回缓存值（便于 HTTP API 或诊断日志）。
+        """
+        try:
+            platform_id = str(umo).split(":", 1)[0]
+            platform = self.context.get_platform_inst(platform_id)
+            clients = (
+                getattr(getattr(platform, "bot", None), "_wsr_api_clients", None)
+                if platform is not None
+                else None
+            )
+            keys = [str(k) for k in clients if k] if isinstance(clients, dict) else []
+            umo_sid = getattr(self, "_umo_self_ids", {}).get(umo, "")
+            plat_sid = getattr(self, "_platform_self_ids", {}).get(platform_id, "")
+            if keys:
+                if umo_sid and umo_sid in keys:
+                    return umo_sid
+                if plat_sid and plat_sid in keys:
+                    return plat_sid
+                if len(keys) == 1:
+                    return keys[0]
+                if platform is not None:
+                    meta = platform.meta()
+                    mid = str(getattr(meta, "id", "") or "")
+                    if mid in keys:
+                        return mid
+                return ""
+            return umo_sid or plat_sid or ""
+        except Exception:  # noqa: BLE001
+            return ""
+
+    def _aiocqhttp_diag_suffix(self, umo: str, exc: BaseException) -> str:
+        """ApiNotAvailable 报错时附带连接数与 self_id 诊断，区分「WS 断连」与「多连接缺路由」。"""
+        if type(exc).__name__ != "ApiNotAvailable":
+            return ""
+        try:
+            platform_id = str(umo).split(":", 1)[0]
+            platform = self.context.get_platform_inst(platform_id)
+            bot = getattr(platform, "bot", None) if platform is not None else None
+            clients = getattr(bot, "_wsr_api_clients", None)
+            client_count = len(clients) if isinstance(clients, dict) else -1
+            sid = self._resolve_platform_self_id(umo) or "-"
+            return f" [aiocqhttp diag: self_id={sid}, wsr_clients={client_count}]"
+        except Exception:  # noqa: BLE001
+            return ""
+
+    async def _send_aiocqhttp_with_self_id(
+        self, umo: str, chain: MessageChain
+    ) -> bool | None:
+        """在 aiocqhttp 平台上显式携带 self_id 发送消息，绕过 send_by_session(event=None)。
+
+        返回 True 表示已通过 aiocqhttp 通道完成发送；返回 None 表示当前会话不适用
+        （非 aiocqhttp 平台、缺少有效数字 session_id 或无可用 self_id），交由调用方
+        走标准 `context.send_message`。传输异常（如 WS 断连抛 ApiNotAvailable）原样上抛。
+        """
+        parts = str(umo).split(":", 2)
+        if len(parts) != 3:
+            return None
+        platform_id, msg_type, raw_session_id = parts
+        platform = self.context.get_platform_inst(platform_id)
+        if platform is None:
+            return None
+        bot = getattr(platform, "bot", None)
+        if bot is None or not hasattr(bot, "send_private_msg"):
+            return None
+        if not isinstance(getattr(bot, "_wsr_api_clients", None), dict):
+            return None
+        is_group = msg_type == "GroupMessage"
+        session_id = raw_session_id.split("_")[-1] if is_group else raw_session_id
+        if not session_id or not session_id.isdigit():
+            return None
+        self_id = self._resolve_platform_self_id(umo)
+        if not self_id:
+            return None
+        try:
+            from aiocqhttp import Event as OneBotEvent
+            from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_message_event import (
+                AiocqhttpMessageEvent,
+            )
+        except ImportError:
+            return None
+        self_id_val: int | str = int(self_id) if self_id.isdigit() else self_id
+        synthetic_event = OneBotEvent({"self_id": self_id_val})
+        await AiocqhttpMessageEvent.send_message(
+            bot=bot,
+            message_chain=chain,
+            event=synthetic_event,
+            is_group=is_group,
+            session_id=session_id,
+        )
+        return True
+
+    async def _send_proactive_chain(self, umo: str, chain: MessageChain) -> bool:
+        """主动消息统一通道发送：aiocqhttp 优先显式带 self_id，其余走 context.send_message。"""
+        routed = await self._send_aiocqhttp_with_self_id(umo, chain)
+        if routed is True:
+            return True
+        return bool(await self.context.send_message(umo, chain))
+
     async def _send_via_stages(self, event: object, text: str) -> bool:
         """通过完整装饰/响应阶段发送主动消息（ResultDecorateStage + RespondStage）。
 
@@ -2792,12 +3315,21 @@ class HumanizerPlugin(Star):
                 event.platform_meta = platform.meta()
 
             send_count = 0
+            send_confirmed = False
             original_send = event.send
 
             async def tracked_send(*args, **kwargs):
-                nonlocal send_count
+                nonlocal send_count, send_confirmed
                 r = await original_send(*args, **kwargs)
                 send_count += 1
+                # v4.3.9（R8-B P1-2）：CronMessageEvent.send 在「平台未找到」时
+                # 静默 return（框架 cron/events.py:56-61），既不抛异常也不返回
+                # False——旧实现无条件 +1，把「平台未找到」误判成发送成功，
+                # 进而误加未回复计数、误写历史、误记 proactive_sent。
+                # 只有真正走完 super().send() 才会置 _has_send_oper
+                # （astr_message_event.py），用它做二次确认。
+                if r is not False and getattr(event, "_has_send_oper", False):
+                    send_confirmed = True
                 return r
 
             event.send = tracked_send
@@ -2813,7 +3345,7 @@ class HumanizerPlugin(Star):
                         await processed
                     if event.is_stopped():
                         break
-                return send_count > 0
+                return send_confirmed
             finally:
                 event.send = original_send
                 event.platform_meta = old_platform_meta
@@ -2860,14 +3392,25 @@ class HumanizerPlugin(Star):
             conv_persona_id = getattr(conv, "persona_id", None) if conv else None
             # 从 umo 解析平台名（如 "aiocqhttp:GroupMessage:123" → "aiocqhttp"）
             platform_name = umo.split(":")[0] if ":" in umo else "webchat"
-            _, persona, _, _ = (
-                await self.context.persona_manager.resolve_selected_persona(
+            # v4.3.8：宿主 4.30 起 resolve_selected_persona 签名收敛为
+            # (umo, platform_name) 且返回三元组；旧宿主（≤4.29）还接受
+            # conversation_persona_id / provider_settings 并返回四元组。
+            # 旧写法在新宿主上抛 TypeError → 主动消息静默退化为兜底人设
+            # （实测 2026-12-10 14:43 日志「读取会话人设失败」即此因）。
+            # 这里「新签名优先、旧签名兜底」，两种宿主都能取到人设。
+            persona_manager = self.context.persona_manager
+            try:
+                resolved = await persona_manager.resolve_selected_persona(
+                    umo=umo, platform_name=platform_name
+                )
+                persona = resolved[1] if len(resolved) > 1 else None
+            except TypeError:
+                _, persona, _, _ = await persona_manager.resolve_selected_persona(
                     umo=umo,
                     conversation_persona_id=conv_persona_id,
                     platform_name=platform_name,
                     provider_settings={},
                 )
-            )
             if persona and isinstance(persona, dict):
                 return str(persona.get("prompt") or "").strip()
         except Exception as e:  # noqa: BLE001
@@ -2906,6 +3449,21 @@ class HumanizerPlugin(Star):
             event.set_extra("_humanizer_llm_replied", True)
         except Exception:  # noqa: BLE001
             pass
+
+        # v4.3.1（W3）：流式输出路径补停输入状态。宿主 STREAMING_RESULT
+        # 早退不触发 after_message_sent（respond/stage.py:238-252 send_streaming
+        # 后 return；result_decorate/stage.py:134-135 同样早退），presence 会
+        # 刷新到 150s 兜底。on_llm_response 由 agent 完成钩子触发
+        # （astr_agent_hooks.py on_agent_done，流式/非流式均触发），此处仅当
+        # 本会话启用流式输出时按会话停止；非流式仍由发送侧钩子停止。
+        # 不做 W8（空链提前停）——本批明确不做。
+        try:
+            if self._streaming_output_enabled(event):
+                await self._typing_presence.stop_for(
+                    getattr(event, "unified_msg_origin", "") or ""
+                )
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"[TypingPresence] 流式补停异常(忽略): {e}")
 
         text = getattr(resp, "completion_text", None)
         # 空白输出原样放行：模型可能输出空文本，若送去处理会被自行编造
@@ -2957,6 +3515,48 @@ class HumanizerPlugin(Star):
         if final is not None and final != text:
             resp.completion_text = final
 
+    def _streaming_output_enabled(self, event: AstrMessageEvent) -> bool:
+        """v4.3.1（W3）：判定本会话回复是否走流式投递。
+
+        镜像宿主判定链（process_stage/method/agent_sub_stages/internal.py
+        :175-177/:302-305/:393，third_party.py 同构）：
+        1. 会话级 extra ``enable_streaming`` 覆盖优先；
+        2. 否则读宿主 ``provider_settings.streaming_response``（经
+           context.get_config(umo=...)，与 main 既有宿主配置读取同路径）；
+        3. ``unsupported_streaming_strategy == "turn_off"`` 且平台不支持
+           流式消息时，宿主回落普通发送（STREAMING_RESULT 不成立），不算流式。
+        任何读取失败按非流式处理（宁可由发送侧钩子停，不误停）。
+        注：webchat 的 live 模式恒流式，但 presence 仅 aiocqhttp 私聊启用，
+        不覆盖该路径。
+        """
+        try:
+            override = event.get_extra("enable_streaming")
+        except Exception:  # noqa: BLE001
+            override = None
+        ps: dict = {}
+        try:
+            umo = getattr(event, "unified_msg_origin", "") or ""
+            cfg = self.context.get_config(umo=umo) or {}
+            ps = cfg.get("provider_settings") or {}
+        except Exception:  # noqa: BLE001
+            ps = {}
+        if override is not None:
+            streaming = bool(override)
+        else:
+            streaming = bool(ps.get("streaming_response", False))
+        if not streaming:
+            return False
+        try:
+            if (
+                ps.get("unsupported_streaming_strategy", "realtime_segmenting")
+                == "turn_off"
+                and not event.platform_meta.support_streaming_message
+            ):
+                return False
+        except Exception:  # noqa: BLE001
+            pass
+        return True
+
     # ------------------------------------------------------------------
     # 拟人打字延迟：发送前模拟真人"阅读→犹豫→打字"耗时（v3.4）
     # ------------------------------------------------------------------
@@ -2992,6 +3592,11 @@ class HumanizerPlugin(Star):
                             "[Typing] 本轮已发送语音，抑制文字正文（语音模式纯语音）"
                         )
                         result.chain = []
+                    # v4.3.0：本轮不再发送正文，输入状态一并停止
+                    # v4.3.1（W1）：按会话匹配停止，避免误停其它会话
+                    await self._typing_presence.stop_for(
+                        getattr(event, "unified_msg_origin", "") or ""
+                    )
                     return
             except Exception as e:  # noqa: BLE001
                 logger.warning(f"[Typing] 语音抑制检查异常(放行): {e}")
@@ -3028,6 +3633,11 @@ class HumanizerPlugin(Star):
                                     f"| 本轮已发: {sent_plain_texts!r}"
                                 )
                                 _dedupe_result.chain = []
+                                # v4.3.0：复读拦截后不再发送，输入状态停止
+                                # v4.3.1（W1）：按会话匹配停止，避免误停其它会话
+                                await self._typing_presence.stop_for(
+                                    getattr(event, "unified_msg_origin", "") or ""
+                                )
                                 return
             except Exception as e:  # noqa: BLE001
                 logger.warning(f"[复读拦截] 检查异常(放行): {e}")
@@ -3124,19 +3734,40 @@ class HumanizerPlugin(Star):
                     f"(目标{delay:.1f}s, 已耗{_elapsed:.1f}s, 回复{len(text)}字)"
                 )
             else:
-                logger.debug(
+                # v4.3.9（R8-E）：补零也要计数，且日志从 debug 升到 info。
+                # 补足式语义下「生效」长期为 0（实测 47 轮全补零），而此前只记
+                # 生效不记补零——stats 里永远看不到「延迟其实一直没工作」；
+                # 日志又是 debug，插件日志一旦调到 INFO 连这 47 条证据都会消失。
+                self._bump_stats("typing_delay_skipped")
+                logger.info(
                     f"[Typing] 目标 {delay:.1f}s 已被自然耗时 {_elapsed:.1f}s "
                     f"覆盖，零补足 (回复{len(text)}字)"
                 )
+
+            # v4.3.0：延迟结算完毕、框架即将发送，停止输入状态刷新
+            # v4.3.1（W1）：按会话匹配停止，避免误停其它会话
+            await self._typing_presence.stop_for(
+                getattr(event, "unified_msg_origin", "") or ""
+            )
 
             # v3.6.0 分段发送：延迟结算后、框架发送前，把长回复拆成多条
             # 连发（多气泡拟人）。放在补足延迟之后保证「先想好、再逐条
             # 发」的顺序；拆不出多段时不动待发链，框架照常发送。
             # v4.12.2：停用机械分段，所有回复整条发送。
-            # split_enable 保留为兼容配置（旧配置仍可读），但不再驱动发送。
-            self._t("split_enable", False)
+            # split_enable 保留为兼容配置（旧配置仍可读），但不再驱动发送；
+            # 原调用点 `_split_send_bubbles(...)` 已移除，该方法体保留供将来恢复
+            # （tests/test_split_wiring.py 钉死「方法必须存在且不得被调用」）。
+            # v4.3.9（R8 审查）：此处原有一句游离的 `self._t("split_enable", False)`
+            # ——读值即丢弃、无任何副作用，属重构残留，已删除。
         except Exception as e:  # noqa: BLE001
             logger.warning(f"[Typing] 延迟钩子异常(放行不延迟): {e}")
+            try:
+                # v4.3.1（W1）：异常兜底停止同样按会话匹配
+                await self._typing_presence.stop_for(
+                    getattr(event, "unified_msg_origin", "") or ""
+                )
+            except Exception:  # noqa: BLE001
+                pass
 
     # ---- 打字延迟辅助 ----
 
@@ -3411,14 +4042,18 @@ class HumanizerPlugin(Star):
             except Exception:  # noqa: BLE001
                 # provider 尚未加载时留空下拉，运行时自动探测兜底
                 pass
-            # v3.5.0：rerank provider 下拉。框架 context 没有专门的
-            # get_all_rerank_providers()，直接读 provider_manager 的注册列表
-            #（与 get_all_embedding_providers 同源）；id 提取方式与 embedding 相同。
+            # v3.5.0：rerank provider 下拉。宿主 4.30.4 起提供公开的
+            # context.get_all_rerank_providers()；旧宿主没有该方法，回落到
+            # provider_manager 的注册列表（与 get_all_embedding_providers 同源）。
             try:
-                pm = getattr(self.context, "provider_manager", None)
-                insts = getattr(pm, "rerank_provider_insts", None) or []
+                getter = getattr(self.context, "get_all_rerank_providers", None)
+                if callable(getter):
+                    insts = getter()
+                else:
+                    pm = getattr(self.context, "provider_manager", None)
+                    insts = getattr(pm, "rerank_provider_insts", None) or []
                 rr_options = []
-                for p in insts:
+                for p in insts or []:
                     pid = self._embedding_provider_id(p)
                     if pid:
                         rr_options.append(pid)
@@ -3914,7 +4549,9 @@ class HumanizerPlugin(Star):
             return {
                 "styles": [],
                 "degraded": True,
-                "error": f"状态快照构建失败: {e}",
+                # v4.3.2（P3）：降级文案不携带异常原文（可能含路径/内部细节），
+                # 详情仅进日志（上方 logger.debug 已记录），避免经 Web API 泄漏。
+                "error": "状态快照构建失败，详情见插件日志",
                 "version": str(getattr(self, "_plugin_version", "") or ""),
                 "started_at": int(getattr(self, "_started_ts", 0) or 0),
             }
@@ -4061,6 +4698,18 @@ class HumanizerPlugin(Star):
             self._metrics.start_turn()
         except Exception:  # noqa: BLE001
             pass
+        # v4.3.0：本轮若为私聊且协议端支持，开始向对方刷新「对方正在输入…」；
+        # 消息发出（after_message_sent）或延迟结算时停止。失败只记 debug，
+        # 不影响正常回复。
+        if self._t("presence_enable", True):
+            try:
+                await self._typing_presence.start(
+                    event,
+                    interval=self._t_num("presence_interval", 4.0),
+                    max_seconds=self._t_num("presence_max_seconds", 150.0),
+                )
+            except Exception as e:  # noqa: BLE001
+                logger.debug(f"[TypingPresence] 启动异常(忽略): {e}")
         injected: dict[str, int] = {}
         for spec in INJECTORS:
             # 依赖项本轮没有产出（例如风格未启用）时，后续注入器一并跳过
@@ -4074,8 +4723,24 @@ class HumanizerPlugin(Star):
                 continue
             if not text:
                 continue
-            self._record_inject(spec.record_key, text)
-            self._apply_injection(req, text, spec.placement)
+            # v4.3.9（R8-A P1-1/P1-3）：记录与落位此前在 try 之外，且
+            # `_apply_injection` 的 system 分支内部无 try（只靠外层 finally-less
+            # 结构），实测可抛异常逃出整个 on_llm_request 钩子——违反「单项异常
+            # 只跳过该项、绝不影响回复」的设计承诺。现在把这两步一并纳入兜底：
+            # 记录失败只丢统计，落位失败只丢这一段注入，都不影响整轮请求。
+            try:
+                self._record_inject(spec.record_key, text)
+            except Exception as e:  # noqa: BLE001
+                if self._inject_debug():
+                    logger.debug(f"[Humanizer] 注入统计记录失败(忽略): {e}")
+            try:
+                self._apply_injection(req, text, spec.placement)
+            except Exception as e:  # noqa: BLE001
+                if self._inject_debug():
+                    logger.warning(
+                        f"[Humanizer] 注入 {spec.name} 落位失败（已跳过）: {e}"
+                    )
+                continue
             injected[spec.name] = len(text)
         self._inject_last = injected
 
@@ -4298,9 +4963,9 @@ class HumanizerPlugin(Star):
 
         生活状态两分支：
         - enable_llm_timeline（v3.0 新增，默认关）：LLM 每日生活时间线，
-          注入「当前时段」行（下午 · 咖啡店打工 · 心情带劲）；存量用户不开
-          此开关时行为与 v2.9 完全一致。
-        - 否则：现有日程模板（【你的当前状态】），行为不变。
+          注入「你自己当前时段」行（下午 · 咖啡店打工 · 心情带劲）+ 归属护栏；
+          存量用户不开此开关时行为与 v2.9 完全一致。
+        - 否则：现有日程模板（【你的当前状态】），附带同一归属护栏。
         """
         try:
             gap_enabled = bool(self._time("enable_gap", True))
@@ -4329,7 +4994,12 @@ class HumanizerPlugin(Star):
             if not (gap_text or state_text or last_chat_line):
                 return ""
             if not gap_enabled:
-                return state_text
+                # v4.3.11：gap 关闭时同样保留主语标签 + 归属护栏，避免生活状态
+                # 裸文本被误读成对方的行程。
+                if not state_text:
+                    return ""
+                label = state_label
+                return f"{label}：{state_text}\n{STATE_OWNERSHIP_GUARD}"
             include_clock = bool(self._time("include_wall_clock", True))
             # v4.1.0：墙钟行自动跟随宿主——框架 provider_settings.datetime_system_prompt
             # 开启时每轮已注入 <system_reminder>Current datetime…</system_reminder>，
@@ -4495,15 +5165,20 @@ class HumanizerPlugin(Star):
         return gap_fn(self._prev_seen.get(umo), now_cn().timestamp(), gap_threshold)
 
     def _life_state_text(self) -> tuple[str, str]:
-        """生活状态文本 + 行标签（"当前时段"= LLM 时间线，"当前状态"= 基础模板）。"""
+        """生活状态文本 + 行标签（v4.3.11 起都用“你自己”明确主语）。
+
+        LLM 时间线模式（你自己当前时段）与基础模板（你自己当前状态）的
+        标签都限定为 bot 自己：旧的「当前时段」没有主语，模型容易把注入的
+        bot 日程误读成用户的位置/行程。
+        """
         if not self._life("enable_life", True):
-            return "", "当前状态"
+            return "", "你自己当前状态"
         if bool(self._life("enable_llm_timeline", False)):
             text = self._llm_timeline_text()
             if text:
-                return text, "当前时段"
+                return text, "你自己当前时段"
             # LLM 时间线不可用（生成中/失败）：回退基础模板，避免注入空行
-        return self._life_block(), "当前状态"
+        return self._life_block(), "你自己当前状态"
 
     def _life_block(self) -> str:
         """构建基础生活状态文本（v2.5 日程模板）。
@@ -4813,6 +5488,13 @@ class HumanizerPlugin(Star):
                 if cur is None and self._life_store is not None:
                     cur = self._life_store.current_for_date(date)
                 if cur is None:
+                    # v4.3.1：防双生成——懒生成已在跑（慢生成跨 00:05）时
+                    # 跳过本次日更，避免两条 LLM 生成并发写当日时间线。
+                    _existing_gen = self._life_gen_tasks.get(date)
+                    if self._life_generating or (
+                        _existing_gen is not None and not _existing_gen.done()
+                    ):
+                        continue
                     await self._generate_life_async(now, date)
             except asyncio.CancelledError:
                 return
@@ -5278,13 +5960,16 @@ class HumanizerPlugin(Star):
         导入的语料进入「用户语料池」，与内置 base 自动合并参与提炼与检索。
         兼容旧式调用：/style_import <风格名> <文件|文本>（忽略风格名，统一进用户池）。
         """
-        parts = arg.split(maxsplit=2)
-        if not parts:
+        raw = (arg or "").strip()
+        if not raw:
             await event.send(
                 _plain_chain("用法：/style_import <文件路径|语料文本>\n"
                 "支持 txt（每行一句）、jsonl、json 数组、csv。")
             )
             return
+        # v4.3.2（R3-N1）：多行粘贴整体作为语料文本——此前按空白（含换行）
+        # 切分只剩一行，多行文本必然解析失败。
+        parts = [raw] if "\n" in raw else raw.split(maxsplit=2)
         # 旧式 `<名称> <文件|文本>` 或 `<文件|文本>` 兼容
         if len(parts) >= 2:
             body = parts[1].strip()
@@ -5302,11 +5987,17 @@ class HumanizerPlugin(Star):
         candidate = self._resolve_allowed_corpus_path(body)
         if candidate:
             try:
+                # v4.3.2（P3）：读取上限约 100 万字符，防超大文件无界全读
                 with open(candidate, "r", encoding="utf-8", errors="replace") as f:
-                    text = f.read()
+                    text = f.read(1_000_001)
                 filename = os.path.basename(candidate)
             except OSError as e:
                 await event.send(_plain_chain(f"读取文件失败：{e}"))
+                return
+            if len(text) > 1_000_000:
+                await event.send(
+                    _plain_chain("语料过大（超过约 100 万字符），请拆分后再导入。")
+                )
                 return
 
         pairs = parse_corpus_text(text, filename)
@@ -5435,7 +6126,9 @@ class HumanizerPlugin(Star):
             _plain_chain(
                 f"已从聊天记录学习 {added} 对（本次上限 {limit}），"
                 f"用户语料池共 {pool_stats(self._user_corpus_path).get('pairs', 0)} 对。\n"
-                "语料已参与下一次风格指纹；要更新静态风格档案可再发 /style_build <风格名>。"
+                "语料已参与下一次风格指纹；要更新静态风格档案可再发 /style_build <风格名>。\n"
+                # v4.3.1（S3）：语料全局用途警示（仅文案，不加命令/键）
+                "提示：学到的语料会作为风格示例用于所有会话（含群聊），请确认内容可公开。"
             )
         )
 
@@ -5839,6 +6532,12 @@ class HumanizerPlugin(Star):
         self._save_stats()
         # v3.0：停用前无条件刷盘活动时间与情绪/承诺状态
         self._flush_time_state()
+
+        # v4.3.0：停止「对方正在输入…」刷新循环
+        try:
+            await self._typing_presence.stop()
+        except Exception:  # noqa: BLE001
+            pass
 
         # v4.0：KB 状态收口由服务执行——清就绪表与同步守卫并交回待取消任务
         # （v3.4.6：取消后 _kb_syncing 残留无碍，实例即弃；job 的 finally 亦自清）

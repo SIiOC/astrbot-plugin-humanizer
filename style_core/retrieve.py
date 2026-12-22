@@ -15,6 +15,119 @@ main.py 调用框架 kb_manager.retrieve() 得到原始结果后，
 
 MAX_RESULTS = 20  # 单次最多接受的结果数
 
+# v4.3.9（R8-D）：多样性重排默认参数
+#   alpha = 相关度权重（1-alpha 给「与已选示例的相似度」惩罚）；0.7 ≈ 以相关为主、
+#           只在明显撞车时换掉。
+#   候选放大倍数：要在「候选池 → 最终 k」之间有东西可选，必须多取一些——
+#   旧链路是 top_k_fusion=candidates / top_m_final=top_k，等于候选池直接被
+#   截断到 k，我们就只剩「收或不收」，没有任何重排空间（R7-D 的 P2 结论）。
+FETCH_MULTIPLIER = 3
+
+
+def _bigrams(text: str) -> set[str]:
+    s = "".join(str(text or "").split())
+    if len(s) <= 1:
+        return {s} if s else set()
+    return {s[i: i + 2] for i in range(len(s) - 1)}
+
+
+def content_similarity(a: str, b: str) -> float:
+    """两条示例的内容相似度（字符二元组 Jaccard，0~1）。
+
+    取二元组而非整句，是为了让「同一句式的不同内容」不被判成重复，而
+    「只有人名/时间不同的同模板句」被判成高度相似——这正是需要去重的情形。
+    """
+    ba, bb = _bigrams(a), _bigrams(b)
+    if not ba or not bb:
+        return 0.0
+    inter = len(ba & bb)
+    if not inter:
+        return 0.0
+    return inter / len(ba | bb)
+
+
+def dedupe_rows(rows: list[dict]) -> list[dict]:
+    """按 content 精确去重（保序）。
+
+    多库融合（kb_names 多个）或分片重叠时，同一 chunk 可能被返回两次；
+    旧链路会把它渲染成两条一模一样的示例，白占 prompt 预算。
+    """
+    out: list[dict] = []
+    seen: set[str] = set()
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        content = str(row.get("content", "") or "")
+        if not content:
+            continue
+        if content in seen:
+            continue
+        seen.add(content)
+        out.append(row)
+    return out
+
+
+def diversify_rows(
+    rows: list[dict], k: int, *, alpha: float = 0.7
+) -> list[dict]:
+    """在候选池里选出 k 条既相关又互不雷同的示例（MMR 简化版）。
+
+    - 相关度用**排名**代理（检索结果本身已按分数排序，我们的行不带分数）：
+      ``rel(i) = 1 / (1 + i)``，第一名 1.0；
+    - 惩罚项取「与已选示例的最大相似度」：``(1 - alpha) * max_sim``；
+    - alpha=1 等价于纯取前 k（保留旧行为），alpha=0 等价于只看多样性。
+
+    纯函数、无随机；候选不足 k 时返回全部，顺序即选择顺序。
+    """
+    pool = dedupe_rows(rows)
+    if k <= 0 or not pool:
+        return []
+    if len(pool) <= k:
+        return pool
+    try:
+        a = float(alpha)
+    except (TypeError, ValueError):
+        a = 0.7
+    a = min(1.0, max(0.0, a))
+    remaining = list(range(len(pool)))
+    chosen: list[int] = []
+    while remaining and len(chosen) < k:
+        best_idx = None
+        best_score = None
+        for idx in remaining:
+            rel = 1.0 / (1.0 + idx)
+            if chosen:
+                sim = max(
+                    content_similarity(
+                        str(pool[idx].get("content", "")),
+                        str(pool[j].get("content", "")),
+                    )
+                    for j in chosen
+                )
+            else:
+                sim = 0.0
+            score = a * rel - (1.0 - a) * sim
+            if best_score is None or score > best_score:
+                best_score, best_idx = score, idx
+        remaining.remove(best_idx)
+        chosen.append(best_idx)
+    return [pool[i] for i in chosen]
+
+
+def _resolve_fetch_count(candidates, top_k: int, diversify: bool) -> int:
+    """底层检索该取回多少条（diversify 关闭时与旧行为逐字一致）。"""
+    try:
+        k = max(1, int(top_k))
+    except (TypeError, ValueError):
+        k = 1
+    if not diversify:
+        return k
+    try:
+        c = int(candidates)
+    except (TypeError, ValueError):
+        c = k
+    return max(k, min(c if c > 0 else k, k * FETCH_MULTIPLIER))
+
 
 # ---------------------------------------------------------------------------
 # v4.0 Phase 4：知识库命名/描述/结果扁平化的单一事实源（自 main.py 下沉）。
@@ -79,6 +192,8 @@ async def retrieve_section(
     candidates: int,
     top_k: int,
     timeout: float,
+    diversify: bool = False,
+    alpha: float = 0.7,
 ) -> str:
     """单次底层检索 + 渲染（v4.0 Phase 4 自 main._kb_retrieve_section 下沉）。
 
@@ -89,20 +204,31 @@ async def retrieve_section(
     - 结果经 flatten_content_rows 扁平化，空结果返回 ""；
     - 渲染委托 inject.build_example_section（延迟导入避免模块级依赖环）。
     - wait_for 超时/调用异常**不吞**，由调用方兜底（回退纯风格注入）。
+
+    v4.3.9（R8-D）新增两个可选参数（默认值与旧行为完全一致，不改变既有
+    调用方语义）：
+    - ``diversify=True``：底层多取 ``k × FETCH_MULTIPLIER``（夹在 candidates
+      以内）→ 精确去重 → ``diversify_rows`` 按 MMR 选回 k 条。默认 False，
+      因为真正的多样性重排需要放大 ``top_m_final``，这属于检索预算决策，
+      由调用方显式开启。
+    - ``alpha``：diversify 的相关度权重，见 ``diversify_rows``。
     """
     import asyncio
 
     from . import inject
 
+    fetch = _resolve_fetch_count(candidates, top_k, diversify)
     result = await asyncio.wait_for(
         kb_manager.retrieve(
-            query, kb_names=[kb_name], top_k_fusion=candidates, top_m_final=top_k
+            query, kb_names=[kb_name], top_k_fusion=candidates, top_m_final=fetch
         ),
         timeout=timeout,
     )
-    rows = flatten_content_rows(result)
+    rows = dedupe_rows(flatten_content_rows(result))
     if not rows:
         return ""
+    if diversify:
+        rows = diversify_rows(rows, top_k, alpha=alpha)
     return inject.build_example_section(rows, top_k)
 
 

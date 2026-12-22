@@ -225,7 +225,10 @@ def silence_event(event: AstrMessageEvent) -> None:
     """阻止单条事件继续触发 LLM（吞掉中间消息）。"""
     if event is None:
         return
-    event.should_call_llm(True)
+    # v4.3.1（W6）：宿主语义 True=允许 LLM（astr_message_event.py:372-377
+    # should_call_llm 直接赋 call_llm），静音意图应为 False。旧实现写 True
+    # 与意图相反（被下方 stop_event 掩盖，无实害）；stop_event 行为保持不变。
+    event.should_call_llm(False)
     try:
         event.clear_result()
     except Exception:

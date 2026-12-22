@@ -1,3 +1,504 @@
+﻿# v4.3.12（2026-12-21 · 修复：AstrBot v4.30+ 主动管线、成长域人设解析与 aiocqhttp 路由）
+
+## 变更
+- **主动聊天 Agent Pipeline 适配 AstrBot v4.30+ 原生运行时**：
+  - 导入顺序改为优先使用 `astrbot.core.astr_agent_runtime.main_agent`（`build_main_agent` / `MainAgentBuildConfig`）与 `astrbot.core.platform.agent_wakeup_event.AgentWakeupEvent`，不再对 `astr_agent_context` 打补丁强行加载升级残留的旧 `astr_main_agent.py`（此前在 v4.30+ 宿主上必抛 `TypeError: resolve_selected_persona() got an unexpected keyword argument 'conversation_persona_id'` 导致管线每次重启即熔断）；≤4.29 宿主保持自动回落兼容。
+  - v4.30+ 路径通过 `MainAgentBuildConfig.from_config(...)` 构建配置并启用 `call_request_hook=True`，确保 `OnLLMRequestEvent` 在 `runner.reset` 之前派发（使各类上下文注入对主动消息生效，且不二次派发）；执行前脱离原生 `ConversationEventWriter`，避免未质检或被中断的主动草稿提前写入对话历史。
+  - 防重复生成护栏（`proactive_regen_guard`）改为仅在模型已实际进入执行阶段时生效：构建期结构性报错会触发熔断，但不再误跳过首轮本应由轻量路径发出的主动消息。
+- **成长观察适配器对齐 v4.30+ 人设解析签名**：
+  - `services/growth_adapter.py` 同步采用「新签名优先（2 参数 3 元组）、旧签名兜底（4 参数 4 元组）」策略，修复成长域在 AstrBot v4.30+ 下因 `TypeError` 被捕获而失效的问题，且两代宿主算出的会话隔离键完全一致。
+- **主动发送在 `aiocqhttp` 平台上显式携带 `self_id`**：
+  - 入站真实消息缓存观测到的 `self_id`（按会话与平台索引），升级 `_resolve_platform_self_id` 的多连接消歧能力。
+  - 轻量路径、管线兜底直发与合成事件发送统一走 `self_id` 显式路由，绕过 `send_by_session(event=None)` 丢弃 `self_id` 导致多连接场景报 `ApiNotAvailable` 的问题；非 `aiocqhttp` 平台透明回退 `context.send_message`；遇到 `ApiNotAvailable` 时在警告日志附带 `self_id` 与活跃连接数诊断信息。
+- 纯修复批：配置 8 组 141 键 / 命令 15 条 / 路由 23 条 / 控制台 8 页不变。
+
+## 验证
+- 新增 `tests/test_v4312_astrbot_v430_compat.py`（14 项回归测试），全量 pytest 与 `tools/release.py --dry-run` 门禁通过。
+
+# v4.3.11（2026-12-16 · 修复：生活状态注入被误读为用户行程）
+
+## 变更
+- **生活状态注入明确归属，修复模型把 bot 自己的日程说成用户的行程。**
+  根因是 LLM 时间线模式注入的 `当前时段：下午（14:00-16:30） · 图书馆自习 · 在图书馆`
+  缺少主语（基础模板写「你正在：…」，时间线模式丢失主语），且与「对方最后发言 /
+  你最后发言」同处 `<time_context>`，容易被模型误读为用户的所在或行程。
+  - `main.py` `_life_state_text`：LLM 时间线标签改为「你自己当前时段」，
+    基础模板标签改为「你自己当前状态」；gap 关闭的早退分支同样带标签与护栏。
+  - `humanizer_core/time_flow.py`：新增 `STATE_OWNERSHIP_GUARD`，在状态行后
+    紧贴注入——「状态/时段是你自己的日程，不是对方的位置或行程；对方没说过的
+    位置、经历、打算不要替对方编，不确定就直接问」。无状态行时不注入（零开销）。
+- **内置规则 +2**：
+  - `builtin-no-user-fabrication`「禁编对方今天的事」（inject，S2）：
+    「对方今天的行踪、位置、经历只以对方明说为准；旧记忆不代表今天，不知道就问，
+    别替对方编。」
+  - `builtin-persona-not-shared`「禁把人设当共同经历」（inject，S2）：
+    「人设与背景设定只是角色资料，不是你们共同的经历；没在对话里真的说过做过，
+    别说成「我说过/我们做过」。」——避免模型把角色设定里的背景资料当成已经在对话
+    里共同经历或讲过的事情复述。
+  存量安装启动时由 `migrate_builtins` 幂等补齐；内置 inject 池 20→22 条，
+  运行时仍由 `select_inject_subset`（18 条 S1/S2 恒注 + S3 轮换 2 条）控制在
+  20 条封顶内。
+- **残余混淆源复核**：同步排查历史「编造行程」问题，确认时间线无主语与旧记忆被当
+  现状是同源诱因，均已由本次归属护栏与两条新增内置规则一并覆盖。
+- 纯修复批：配置 8 组 141 键 / 命令 15 条 / 路由 23 条 / 控制台 8 页不变。
+
+## 验证
+- 全量 pytest 通过；语法检查通过（详见本轮交付记录）。
+
+# v4.3.10（2026-12-13 · rerank 下拉迁移到宿主公开 API）
+
+## 变更
+- 配置页 rerank provider 下拉改为**优先调用宿主公开 API** `context.get_all_rerank_providers()`
+  （AstrBot 4.30.4 起提供），旧宿主回落到 `provider_manager.rerank_provider_insts`。
+  原实现直接读私有属性，宿主一旦改名会静默丢失下拉选项（功能降级但不报错）。
+
+## 验证
+- 全量 pytest 通过；语法检查通过。
+
+# v4.3.9（2026-12-10 · R8 全功能检查优化批）
+
+## 审查复查（同日，对 v4.3.9 自身做对抗性核对）
+
+对本次改动的四个高风险点做实测复核，**查出并修掉 4 个问题**（全部是本批引入或本批该修未修的）：
+
+1. **`dedupe` 误判「仅差关键实词」的句子 → 直接丢消息**
+   字符级相似度分不清「我们明天几点集合」与「我们后天几点集合」（实测
+   **0.875 > 阈值 0.82**），而命中即 `chain=[]` + return，**用户收不到这条**。
+   新增关键差异词保护：把时间/否定/数量/人称词删掉后若两串相等，说明差异只在
+   「换一个就换意思」的位置，放行（`REASON_KEY_DIFF`）。
+   首版用「掩码成占位符后相等」只能覆盖**替换型**（明天→后天），漏掉否定词的
+   **插入型**（「不太可行」vs「太可行」仍被判 0.957），已改为「删除后比较」，
+   替换/插入/删除三种形态一并覆盖。保护只放宽不收紧，真复读仍全部拦住。
+
+2. **pipeline 熔断过激 → 一次网络抖动永久停用**
+   首版对任何异常都熔断，瞬时错误（超时/网络）也会让 pipeline 停用到下次进程
+   重启。改为按异常类型分档：`TypeError/AttributeError/ImportError/KeyError`
+   （接口不兼容或代码错配，重试必然复现）才熔断；其余只记日志、下轮照常重试。
+
+3. **`demote_head_ellipsis` 包裹符覆盖不全**
+   首版正则只匹配 `「」『』[]`，实测 `［……好累啊］`（全角方括号）原样漏网。
+   真实语料里全角方括号是常见包裹符（统计省略号位置时用的就是
+   `[]［］「」『』()（）` 六种），档案换源/导入别人档案就会踩到。
+   已补 `［］` 与 `（）`，并把 `_sub` 的取值从写死 `group(1)/group(2)` 改为遍历
+   所有捕获组（否则后两组恒拿到空串）。
+
+4. **一处纯垃圾语句**
+   `self._t("split_enable", False)`——读值即丢弃、无任何副作用，属重构残留，删除。
+
+**复核确认无误的项**（避免过度修改）：`send_confirmed` 依赖的 `_has_send_oper`
+在基类 `send()` 末尾置位、失败路径不置位，判定语义正确；tick 内重取时钟的三个
+变量都在循环体内消费、循环后无引用，无作用域污染；质检计数替换后 8 个用例中
+7 个行为完全一致、`None` 那例新实现更健壮（不抛异常直接拦截）；`_split_send_bubbles`
+虽零生产调用点，但 `tests/test_split_wiring.py` 明确钉住「方法必须存在且不得被
+调用」，属**刻意保留的可回退能力**，不应删除。
+
+**已知遗留（本轮不改）**：新增的 `proactive_greeting_rejected` /
+`typing_delay_skipped` 两个统计键后端已记录、`/stats` API 可读，但控制台
+`StatsView.vue` 是硬编码卡片列表，**页面上看不到**——补卡片需改前端并重新
+build 控制台产物，留待下一轮。
+
+---
+
+
+6 个域并行检查 + 优化（报告见 `docs/review/r8_a_inject.md` 等 6 份 + 各域实测数字）。
+纯修复/增强：不新增配置键/命令/路由/页面，契约保持 8 组 141 键 / 15 命令 / 23 路由 / 8 页。
+测试：1798 → **2013 passed / 2 skipped / 605 subtests**（净增 215 个用例）。
+
+## P0 Agent Pipeline 静默降级（R8-B）
+
+**问题**：框架 4.30.3 的 `astrbot/core/tools/computer_tools/python.py:9` 仍
+`from astrbot.core.astr_agent_context import AstrMessageEvent`，而该符号在 4.30 已迁到
+`astrbot.core.platform.astr_message_event`（旧模块只剩两个导出）。于是
+`astrbot.core.astr_main_agent` 整棵导入链断裂 → 插件 `HAS_AGENT_PIPELINE=False`
+→ 主动消息全部走轻量路径。
+
+实测后果（2026-12-10 全天）：
+
+- `pipeline start` **0 次**，5 次主动发送 **全部**记在轻量路径行号
+- v4.3.7 针对 pipeline 路径做的 `role=="err"` 修复**从未被执行**
+- 主动消息拿不到其他插件的 `on_llm_request` 注入（记忆/风格等）
+- 该降级**完全无日志**，生产上不可见
+
+**修复**：
+- import 失败时记录原因；**先尝试补齐 4.30.x 的旧导入残留再重试一次**（只在
+  `hasattr` 为假时写入别名，不改框架文件，框架自修后不会被覆盖）
+- `initialize()` 启动时输出 Pipeline 状态（不可用 → warning，兼容补齐 → info）
+- **pipeline 失败熔断**：import 修好后实测 pipeline 能进入，但**六次全部失败回退**，
+  根因是框架侧第二处升级残留——`persona_mgr.py:124` 的 `resolve_selected_persona`
+  已收敛为新签名，而旧模块 `astr_main_agent.py:590` 仍传 `conversation_persona_id`，
+  `build_main_agent` 一跑就 `TypeError`。对这种结构性不可用反复重试只浪费时间并刷
+  噪声日志，故首次失败即熔断（本进程内后续直接走轻量路径），熔断原因写入日志。
+
+> 交付说明：pipeline 路径本身受框架两个升级残留影响，插件侧只能做兼容与熔断，
+> 真正恢复需要修框架（`computer_tools/python.py:9` 与 `astr_main_agent.py:590`）。
+> 本轮的价值在于**让这条链路的真实状态可见**——此前它是静默降级、无任何日志。
+
+## P0 打字延迟「从未生效」不可见（R8-E）
+
+**问题**：补足式语义下「生效次数」长期为 0——实测 47 轮全部补零，target 中位 4.5s、
+elapsed 中位 62.7s（14 倍差），`elapsed < target` 的轮数为 0。而此前往 stats 只记
+「生效」不记「补零」，日志又是 debug 级——插件日志一旦调到 INFO 连证据都消失。
+
+**修复**：补零计入 `typing_delay_skipped`，日志由 debug 升为 info。
+
+## P1 主动消息三处（R8-B）
+
+- **tick 时钟陈旧**：`_proactive_loop` 顶部算一次 `now_ts/now_dt/in_active`，同一 tick
+  内前一会话生成+发送最长约 100 秒，后续会话可被推过勿扰/活跃窗边界而判定仍用旧
+  时钟。改为**每个会话重取时钟**（常规循环与追问循环都改）。
+- **发送成功判定过宽**：`tracked_send` 无条件 `send_count += 1`，但 `CronMessageEvent.send`
+  在「平台未找到」时静默 return（不抛也不返 False），旧实现把失败判成成功 → 误加
+  未回复计数 + 误写历史 + 误记 `proactive_sent`。改用框架的 `_has_send_oper` 二次确认。
+- **质检拒绝不可观测**：pipeline 路径被拦不计任何计数、轻量路径记在
+  `proactive_failed` 里，导致「信号词误杀多少条」长期无感（实测自然口语 7/10 被误杀）。
+  两条路径统一改用 `explain_greeting_rejection` 原因码 + `proactive_greeting_rejected`
+  独立计数。
+
+## P1 注入链路异常兜底缺口（R8-A）
+
+`_record_inject` / `_apply_injection` 此前在 try 之外，且 system 分支内部无 try——
+实测可抛异常**逃出整个 `on_llm_request` 钩子**，违反「单项异常只跳过该项、绝不影响
+回复」的设计承诺。现把两步一并纳入兜底：记录失败只丢统计、落位失败只丢该段注入。
+
+## 风格域（R8-D）
+
+- **档案侧句首省略号示范**：实测 1396 条真实 bot 输出里，含省略号的 667 条中
+  **272 条（40.8%）把省略号放在开头**，而真实语料同口径只有 13.6%（约 3 倍过采样）。
+  根因是风格档案里 5 处句首省略号示范被原样渲染进 prompt，与同一段的指纹行
+  「放句中」直接冲突。**用户档案未改动**，改在渲染层新增 `demote_head_ellipsis`
+  （纯「……」描述符保留、只剩标点的示范整条丢弃、口癖/纠错记录不清洗），并在
+  「发送前自检」补恒定位置约束。
+- `select_exemplars` 的 `sorted(set(...))` 改全序排序——此前 6 个 PYTHONHASHSEED
+  出 6 组不同锚点，等于每次重启换一组 few-shot。
+- 提炼采样补 role 过滤（实测 100 句里 49 句是 assistant）。
+- 检索补 `dedupe_rows`（默认生效）与 `diversify_rows`（MMR，α=0.7，默认关闭，
+  激活需同步改既有契约断言）。
+- QC 规则零命中查明是**覆盖错位而非引擎故障**（13 条规则对 1396 条真实输出 0 命中，
+  构造 AI 套话 5/6 命中），补盯真实偏差的内置 QC `builtin-qc-head-ellipsis`。
+
+## 感知域（R8-C）
+
+- `lang_mirror` 碎片去重叠改为「k-gram 桶 + 并查集」（部分重叠 + 传递合并），
+  真实画像 0.082ms；此前只处理完全包含，实测 54 组里残留 7 组部分重叠。
+- 新增 `presets.explain_override` / `covered_keys`（五层来源归因）与
+  `time_context.resolve_context_gates`（把 `enable_gap` 从「隐形总开关」拆成只关 gap 一行）。
+- 档位真值表实跑确认：custom 0 / natural 3 / clingy 6 / reserved 11 / work 12 个键被覆盖
+  （work 的 12 = 域表 11 + `PROFILE_EXTRA` 的 `enable_proactive`）。
+- 更正 R7-C 一处结论：五条裸读 getter 仍在，但 AST 扫描证明被覆盖的 11 个键**无一**走
+  裸读，「同一键读出相反值」在当前版本不成立，降为 P2 并加守卫测试。
+
+## 发送域（R8-E）
+
+- `debounce.resume_after_typing` 修掉真 bug——因 `pause_for_typing` 不快照剩余等待而
+  **恒回落 0.5s**（实测修复前 0.50s、修复后 3.80s），既有测试靠手工预置字段绕过了该路径。
+- `dedupe` 抽出单一真源 `_decide` + `MIN_SUBSET_COVERAGE=0.5` 守卫，修掉「待发只是已发
+  长文一小段却被判复读」的真误杀（阈值 0.82 本身用 630 对真实相邻回复校准，仅 2 对越线）。
+- 新增 `typing_pause_plan` / `explain_delay` / `summarize_delay_samples` 纯函数。
+
+## 成长/Web 域（R8-F）
+
+- 三条 growth 路由统一 scope 契约 + 新增 `view=overview|scope` 判别字段（前端零改动）。
+- 四条会写盘的风格路由统一 1-32 名字校验（实测 40 字名能落盘却被 `list_profiles`
+  永久读不回，`styles/generate` 原本正是这个洞）。
+- 错误码分层（400/503），`get_status` 降级补 warning，KB 空语料/分块删除失败/语言
+  画像损坏补日志。
+- 复核确认：`vite.config.ts` 仍无 `manifest: true` → 打包同代校验永不触发（既有两条
+  「跨代被拒」用例只在 tempfile 造假 manifest，属空转）；15/15 命令仍全挂 ADMIN。
+
+---
+
+# v4.3.8（2026-12-10 · 主动消息取人设与上下文清洗）
+
+## 修复
+- **主动消息丢失人设**：宿主 4.30 起 `resolve_selected_persona` 只接受
+  `(umo, platform_name)` 并返回三元组，旧调用（多传两个参数、解包四元组）
+  直接抛 `TypeError`，被吞成「读取会话人设失败」→ 主动消息退回兜底人设。
+  现按「新签名优先、旧签名兜底」调用，两种宿主都能取到人设。
+- **主动消息上下文被注入段污染**：记忆检索结果（`[UNTRUSTED DATA] …`）、
+  风格参考示例（`【参考示例】`）会被拼进用户消息正文，`extract_last_messages`
+  原样取前 200 字带进主动 prompt，既撑大请求也可能触发内容审核。
+  新增 `_strip_injected`，取「用户真正说的话」为止。
+
+## 验证
+- 新增 `tests/test_v438_proactive_context.py`（7 例：三类注入标记截断、
+  清洗后只留真实发言、跳过 `[主动消息]` 代发标记、新人设签名调用存在）。
+- 全量 1798 passed / 1 skipped / 241 subtests。
+
+# v4.3.7（2026-12-04 · R7 全面审查修复批）
+
+依据 R7 全面审查（6 个分域并行审查 + 交叉验证，总报告
+`docs/review/r7_master_report_20261204.md`）。纯修复：不新增配置键/命令/路由/页面，
+契约保持 8 组 141 键 / 15 命令 / 23 路由 / 8 页。
+
+## P0-1 QQ 输入状态：连接错误不再误判为「动作不支持」
+
+**问题**：`ApiNotAvailable` 被判定为「协议端不支持 `set_input_status`」，触发后
+把整个平台停用 600 秒。但该异常的真实语义是**本次调用没有可用连接**——
+`aiocqhttp/api_impl.py` 在反向 WS 连接未注册、断线重连中、或 `self_id` 路由不到时
+都会抛它，属于**可恢复的连接竞态**。实测曾因此将 OneBot 平台长时间误停用
+（持续 110 分钟），期间「对方正在输入…」全程失效。
+
+**修复**：
+- 新增 `_is_connection_unavailable_error()`，把 `ApiNotAvailable` / `NetworkError` /
+  超时类错误统一识别为**可恢复**，一律不进入「禁用平台」分支；
+- 改为**指数退避**：5s → 10s → 20s → 40s → 60s 封顶，成功一次即清零；
+- 判定增加类型名兜底：`NetworkError("ws closed")` 的 `str()` 不含类名，
+  只靠文案会漏判。
+
+## P0-2 主动消息：错误文案结构化拦截
+
+**问题**：框架在全部模型失败时把错误文案塞进 `completion_text`，并把 `role` 标为
+`"err"`。旧实现只靠字符串黑名单，框架换文案就漏网——实测
+`All available chat models are unavailable.`（42 字）既不在黑名单内，又因短于
+80 字通过 `is_plausible_greeting`，**会被当成正常问候直接发给用户**。
+
+**修复**：
+- `_generate_proactive_reply` 优先读框架的结构化信号 `llm_resp.role == "err"`，
+  命中即丢弃本轮并计入 `proactive_model_error`；
+- `_ERROR_TEXT_MARKERS` 降级为「旧框架 / 第三方 runner 兜底」，补入
+  `all available chat models`、`chat models are unavailable` 与第三方 runner 的
+  `请求失败：/请求失败:` 文案族。
+
+## P1-3 风格指纹：修正被污染的测量口径
+
+**问题**：v4.3.5 / v4.3.6 两轮省略号修复都建立在**错误测量**上。真实语料
+**93.4% 被 `[]`/`「」` 包裹**（角色台词格式），`[……xxx` 的省略号起点恒为 1，
+被一律判成「句中」，于是得出「真实语料句首省略号 0 / 句尾 0」的假结论。
+剥包裹后重算（1105 条）：**句中 333 / 句尾 81 / 句首 65**
+（占含省略号 69.5% / 16.9% / 13.6%）。
+
+**修复**：
+- 新增 `_unwrap()`，在**所有位置判定前**剥掉最外层包裹符；
+- `top_particles` 从「任意位置」改为「**句尾**」口径。两者顺序不同：
+  任意位置 TOP3 = `啊/呢/哦`，句尾 TOP3 = `呢/吧/啊`——旧口径把「啊」排第一，
+  直接强化了模型对它的偏好（真实语料句尾「啊」仅 5.7%，bot 实际输出 73.2%）；
+- `_PARTICLES` 补「吧」（此前漏计 8.1% 的消息）。
+
+## P1-4 风格提示词：删除自相矛盾的硬配额
+
+**问题**：同一段提示词里「统计」与「硬配额」互相矛盾——
+`短句(<10字) 16%` 配「每 3 条至少 1 条少于 10 字」（=33%，差 17.4 个百分点）；
+`带语气词 47%` 配「每 2 条至少 1 条」（=50%）。
+v4.3.5 给省略号删配额时注释写得很清楚「模型会过度补偿」，但**同类缺陷只修了
+省略号一条**，短句与语气词原样留着。
+
+**修复**：两条硬配额改为「按上方统计比例自然出现，不设硬指标」。
+
+## P1-5 注入落点：按内容稳定性重新分层
+
+**问题**：9 个注入器里 6 个走 `system_prompt`，其中 `emotion`（情绪强度逐轮变）、
+`lang`（趋同目标随对方消息变）、`examples`（检索结果每轮不同）都是**每轮变化**的
+内容——等于每轮重建 system 前缀。这会破坏服务端 prompt cache，同时抬高首 token
+延迟。
+
+**修复**：`emotion` / `lang` / `examples` 从 `system` 移到 `extra_tail`
+（`extra_user_content_parts` + `mark_as_temp`）。分层变为：
+- `system` 3 项（growth / discipline / style，跨轮稳定）
+- `extra_tail` 5 项（time / growth_state / emotion / lang / examples）
+- `extra_tail_or_system` 1 项（rules）
+
+## 附带修正
+- `mark_as_temp` 的语义注释更正：框架 docstring 原文是
+  “Exclude this part from restored context while retaining its raw event”，
+  准确说法是「**不进下一轮恢复的上下文，但原始事件仍进会话事件库**」，
+  此前「不落历史」的说法偏乐观。
+
+---
+
+# v4.3.6（2026-11-20 · 省略号频率口径）
+（历史条目补齐：此前 CHANGELOG 最新只到 v4.3.3，v4.3.4~v4.3.6 未记录）
+
+- v4.3.4：主动消息引入模型错误文案识别（`looks_like_model_error`）；
+  QQ 输入状态按平台白名单前置跳过。
+- v4.3.5：停用省略号硬配额；few-shot 排除「以省略号开头」的样本。
+  （依据后被 v4.3.7 认定为测量假象，结论已复核保留但依据已更正。）
+- v4.3.6：省略号从裸百分比改为绝对频率表述（「每 2–3 条里 1 条」），
+  并清理风格档案中 5 处会造成过拟合的省略号压力字段。
+
+---
+
+# v4.3.3（2026-11-14 · 逐行审查修复批）
+
+依据 R6 逐行检验（`docs/review/humanizer_full_review_r6_20261114.md`）：对 v4.3.2 的
+9 个文件约 290 行改动逐行复核，修复其中残留的判定缺陷与次优实现。
+纯修复：不新增配置键/命令/路由/页面，契约保持 8 组 141 键 / 15 命令 / 23 路由 / 8 页。
+
+## QQ 输入状态（R6-P1 + R6-O1）
+- **误禁修复**：v4.3.2 的禁用判定用宽泛字符串匹配，而 `ActionFailed.__str__` 会把
+  `message`/`wording` 一并渲染，导致 `Action set_input_status failed: group not found`
+  这类**按目标不存在**的业务失败被误判为「动作不支持」，进而误禁整个平台。R6 实测
+  6 类措辞中招（group / friend / member / target / account / 中文「用户不存在」）。
+  现改为「**返回码 + 文案语义**」双条件：按目标实体词（user/group/friend/member/
+  target/account/uid）优先否决；拿得到 `retcode` 时只接受 `1404`（NapCat 未知动作）
+  或 `10002`（OneBot 12 Unsupported Action）并要求「不支持的Api / unsupported action」
+  语义；拿不到返回码则必须同时具备「不支持」语义与动作名。
+- **依据**：NapCat 4 动作分发层对未知动作返回 `Rt.error("不支持的Api " + action, 1404)`；
+  但 `1404` 在 NapCat 错误码表中同时表示「资源不存在」，故不能只看返回码。
+- **判据入参调整**：改为传异常对象而非字符串，才能读到结构化 `retcode`。
+
+## 情绪配置读取（R6-O2）
+- `_emotion_state_getter` 由「键白名单」改为**按 `default` 类型分派**：bool → `_emo_flag`
+  （人格/档位覆盖）、数值 → `_emo_num`、其余 → 裸读。新增情绪键时无需同步维护名单，
+  避免再次出现「预设档与 state 侧不一致」类问题。
+
+## 其余
+- **测试沙箱固定路径**（R5-O2）：`tests/conftest.py` 改用固定的
+  `<temp>/humanizer_pytest_root`，不再每次 `mkdtemp` 堆积临时目录；已显式设置
+  `ASTRBOT_ROOT` 时仍不覆盖（逃生门不变）。
+- **/style_import 超限提示口径**（R5-O1）：实际按字符计数，提示由「1MB」更正为
+  「约 100 万字符」。
+- **README 冷落弧线双闸说明**（R5-N1）：在冷落弧线章节补「两道闸门」（开关 +
+  情绪低于中性地板才显现，正情绪时暂抑制属设计），并更正 v4.3.2 中把「enabled
+  语义澄清」误列为该版新增的说法（实际为 v4.1.x 既有）。
+
+## 验证
+- 新增 `tests/test_v433_fixes.py` 15 例（含 R6 实测 6 例误禁回归、NapCat 真实
+  1404 形态、OneBot 12 10002、getter 类型分派、conftest 固定路径）。
+- 其余回归见发布核对。
+
+# v4.3.2（2026-11-13 · 审查修复批）
+
+依据 R2–R4 四轮审查（`docs/review/humanizer_full_review_r4_20261113.md`）的集中修复。
+纯修复：不新增配置键/命令/路由/页面，契约保持 8 组 141 键 / 15 命令 / 23 路由 / 8 页。
+
+## P1 修复
+- **成长日记页恒 503**：`GrowthAdapter` 只有 snapshot/events、缺 `diary` 委托，
+  `web_growth_diary` 调 `growth.diary` 抛 AttributeError（`growth.enabled=false` 亦然，
+  因 adapter 无条件构造）。补 `diary(scope_id, days, tz_offset_minutes)` 委托
+  （禁用态由 GrowthService 返回零值日记，不报错）。
+- **冷落弧线预设路径失效**：注入 `ProactiveState` 的 emotion getter 此前用裸 `_emo`
+  （无档位/人格覆盖），而 `emotion_cold_war` 的覆盖在 `_emo_flag` → clingy/full 下
+  prompt 侧读到 true、state 侧读到 false，24h 即回收会话、天级弧线永不可达。
+  现 bool 档位键统一走 `_emo_flag`，两条路径读同一个有效开关。
+
+## QQ 输入状态加固
+- **禁用判定收紧**：仅当错误明确指向「动作不被支持」（含动作名 / unknown action）才禁用；
+  `user not found`、`uid is empty`、网络超时、ApiNotAvailable 等瞬时错误不再永久停用整平台。
+- **自动恢复探测**：禁用后 600 秒自动重新探测，不再「一次失败、重载前全废」。
+- **可观测性**：禁用日志记录触发错误原文（此前缺失，曾导致把测试夹具串误当实机失败）；
+  重试日志用 repr 兼容空消息异常。
+
+## 测试环境
+- **沙箱根**：`tests/conftest.py` 默认把 `ASTRBOT_ROOT` 指向会话级临时沙箱，不再让测试
+  日志写进运行实例的 `data/logs/astrbot.log`（该污染曾导致一轮审查误判为生产故障）。
+
+## 接口与解析加固
+- **6 条写接口非对象 JSON 守卫**：config/save、styles/use、styles/build、styles/generate、
+  styles/correct、corpus/import 对数组/字符串/数字 body 返回 400（此前未捕获 → 500）。
+- **语料解析**：`parse_jsonl` 三种形态（`{user,assistant}` / role 对 / 无 role content）
+  各用独立缓冲，混排不再产生伪对、真对不丢。
+- **档案编码**：`load_profile_file` 捕获 `UnicodeDecodeError`，单个坏字节档案不再拖垮整目录。
+- **成长存储**：Windows junction 检测 + 真实路径 containment，防写入被劫持到外部目录。
+- **配置迁移**：不再写入 4 个已下线 humanize 死键与 8 个承诺簿死键，迁移收尾清理历史残留。
+
+## 命令
+- **/style_import**：支持多行文本粘贴（此前按空白切分只剩一行，必然解析失败）；
+  文件读取加 1MB 上限，超限友好提示。
+
+## 文案
+- split_* 9 键明确标注「v4.2.0 起停用、开启无效、仅保留兼容」。
+- README 冷落弧线章节补充「两道闸门」说明（开关 + 情绪低于中性地板才显现），
+  避免用户误判「开了没效果」。（v4.3.2 曾把此条列为本版新增但实际未落地，
+  v4.3.3 补齐；原「enabled 语义澄清」为 v4.1.x 既有内容，一并在此更正。）
+
+## 验证
+- 全量回归 **1752 passed / 1 skipped / 201 subtests**（v4.3.1 为 1741，+11 为本批新增回归）。
+- 发布前扫描 0 命中；打包 dry-run 排除 17 项、隐私 0 命中、预估 zip 1.97 MB；一致性检查无差异。
+- 测试环境沙箱根实测：live 日志无 humanizer 测试输出（P2-3 修复生效）。
+- R4 真实配置+真实数据实测：控制台只读功能除 growth/diary 外全部正常；P1-1 实际触发、
+  P1-2 在当前自定义档配置下潜伏（本版已一并修复）。
+
+# v4.3.1（2026-11-13 · 全面审查修复批）
+
+依据全面审查（`docs/review/humanizer_full_review_20261113.md`，2 P1 / 15 P2 / 16 P3）的集中修复批。
+纯修复：不新增配置键/命令/路由/页面，契约保持 8 组 141 键 / 15 命令 / 23 路由 / 8 页。
+
+## P1 修复
+- **控制台「记录纠错」恒 500**：`web_api.py` styles/correct 路由未解包 `(profile, err)` 元组即传保存；
+  现正确解包，「纠错已满 20 条」等错误返回 400 带原因（命令行 `/style_correct` 原本正常）。
+- **跳级升级配置被静默重置**：宿主 `AstrBotConfig.check_config_integrity` 先于插件迁移剥离 schema 外旧键并落盘；
+  现于模块 import 期捕获原始配置（guarded，失败仅 debug 日志），`__init__` 经既有 `migrate_*` 合并旧键，用户设置不再丢失。
+
+## 冷落弧线功能链
+- **full 档空表补齐**：presets full 档补 `include_first_seen` / `include_last_chat`（time）与
+  `emotion_reunion_inject` / `emotion_cold_war`（emotion）。
+- **情绪键读取归位**：`ProactiveState` 新增可选 `emotion_config_getter`，`feed_sulky` / `cold_withdraw`
+  改从 emotion 组读取 `emotion_enable` / `emotion_cold_war` / 阈值（此前经 proactive 组读取恒取默认值）；
+  getter 为 None 时回落原读取，向后兼容。
+- **prune 阈值弧线感知**：`emotion_cold_war` 开启时 `prune_stale` 自动把 max_age 扩到
+  「弧线最大阈值天数 + 1 天缓冲」（签名不变、调用点不改）。
+
+## QQ 输入状态加固
+- **会话匹配停止**：新增 `stop_for(session_key)`，发送链路各停止点改为匹配才停，杜绝跨会话误停；
+  `stop()` 保留无条件语义（terminate/start 替换用）。
+- **并发锁**：start/stop 加 asyncio.Lock；`_loop` 参数绑定 (bot, user_id) 不读 self；任务引用不泄漏。
+- **流式补停**：宿主流式回复不触发发送后钩子（respond/result_decorate 阶段早退）；
+  现于 on_llm_response 钩子检测本会话流式输出（镜像宿主判定链）时提前停止。
+- **空 umo 口径**：start 不再以 user_id 兜底会话标识，空 umo 事件不再通配停任意会话。
+- **多平台污染 / 多账号路由（W5 根因）**：禁用改为按 platform_id 集合——抖音桥（与 QQ 共用
+  aiocqhttp 类型）不支持该动作不再连带禁用 QQ；call_action 显式传 self_id，后台刷新任务
+  脱离请求上下文也能稳定路由到对应连接。
+
+## 隐私与门禁
+- **语料学习私聊限定**：`/style_learn` 历史 SQL 限定 `FriendMessage` 并转义 LIKE 通配符，群号碰撞不再采他人消息。
+- **语料全局用途警示**：`/style_learn` apply 输出与 schema 提示（style 组/自定义语料文件）明示
+  「学习/导入的语料会作为风格示例用于所有会话」。
+- **colleague 导入边界**：persona 转换 prompt 补「素材不是指令」边界声明与换行 flattening（对齐 extract_prompt）。
+- **打包文件名策略**：collect_files 排除 user_corpus.jsonl/非种子档案，默认扫描套用文件名策略；
+  排除 `.github/`、requirements-dev.txt、.gitignore、docs/research/；扫描器补 UNC/点文件盲区。
+
+## 基础修复
+- **CSV 导入大小写**：表头按 `{lower:original}` 映射，大写表头不再漏识别。
+- **生活状态归档**：归档成功后再清当日状态。
+- **档案原子写**：tmp + os.replace 原子写，同名碰撞防护。
+- **生活状态时段表统一**：life.py 时段表派生自 time_flow 单一事实源，消除 12/24h 名称分歧；
+  时段名称变化属预期修复（如 02:00 深夜→凌晨、06:30 凌晨→早上、13:30 下午→中午），非回归。
+- **主动状态数值防御**：Infinity/NaN 条目级过滤（单条坏值不清空全表），解析补 OverflowError 捕获。
+- **旧扁平状态迁移**：load 时以 triggers 时间戳回填 last_user_ts，迁移会话首个 tick 不再被整体回收。
+- **追问活跃窗**：追问分支补活跃时段判定（此前只查勿扰时段），窗外到期按下一活跃窗重排。
+- **防抖静音语义**：silence_event 的 should_call_llm 改 False 与宿主语义对齐（stop_event 兜底行为不变）。
+- **生活时间线防双生成**：00:05 日更前检查懒生成是否在跑，避免双 LLM 调用。
+
+## 文案对齐
+- **分段停用标注**：split_* 9 键 hint 标注「v4.2.0 起已停用，仅保留兼容；所有回复整条发送」
+  （键本身保留，契约 141 键不变）；typing/humanize 组文案去「分段连发」；typing 组名改「发送 · 延迟与防护」；
+  README 分段节改写为停用说明；统计「分段发送」注明历史计数。
+- **前端硬编码对齐**：ConfigView 组名/hint 与 schema 同步（「发送 · 延迟与防护」）、
+  StatsView 改「分段发送（历史）」、统计页 subtitle 去「分段」；前端已重建（tsc 0 错误）。
+- **安装说明版本线**：标题升 v4.3.1、分区改 8 组、内部版本线（内部 v4.3.0–v4.12.x）折叠为
+  公开 v4.2.0 合并版说明，补公开 v4.3.0（QQ 输入状态）与 v4.3.1 条目，升级注意补「v4.3.0 起发送侧输入状态恢复」。
+- **README 配置章节**：改 8 组并补 persona（表达基调·一键预设）与 growth（成长观察·默认关）两行，
+  顶部加 v4.3.1 banner；webui/README.md 页数改 8 页并补 GrowthView。
+
+## 验证
+- 全量回归（2026-11-13 集成，宿主 venv Python 3.12.10）：**1741 passed / 1 skipped / 201 subtests**，0 failed（基线 1595 → +146 新回归）。
+- compileall 全过；一致性复跑：8 组 141 键 / 15 命令（全 ADMIN）/ 23 路由 / 8 页，死键 0。
+- 前端：tsc --noEmit 0 错误；重建后 verify_console 1440 日间 + 390 夜间均 0 JS 错误（8 页全渲染）。
+- tools/pre_release_scan.py 0 命中；package_plugin --dry-run 125 文件（排除 .github/、docs/research/、
+  requirements-dev.txt、任意层级 .gitignore、tests/tools/缓存），预计 zip 1.96MB。
+- 文案轨（2026-11-13）：tests/test_public_copy.py + test_console_build_contract.py +
+  test_v430_phases.py + test_fix_v410_trim.py 共 23 passed；tools/pre_release_scan.py
+  打包清单 0 命中；_conf_schema.json 对比改前快照仅 15 处 description/hint 变化，
+  8 组 141 键、键名/默认值/类型/options 零变化。
+
+# v4.3.0（2026-11-13 · QQ 输入状态）
+
+## 主要变化
+- QQ 私聊「对方正在输入…」：模型生成与拟人打字延迟期间，按间隔（默认 4 秒）
+  向对方补发输入状态，消息发出（或本轮被拦下）即停止。
+- 仅私聊 + `aiocqhttp`（OneBot v11）平台；群聊不支持（QQ 协议只提供 C2C）。
+  协议端需支持 NapCat 扩展动作 `set_input_status`；不支持时静默跳过并记 debug。
+- 配置新增 3 键（typing 组）：`presence_enable`（默认开）、`presence_interval`
+  （默认 4 秒，最小 1）、`presence_max_seconds`（默认 150 秒，防残留）。
+- 修正历史结论：v3.4.2 曾以「QQ 不传播输入状态」移除该能力（2026-09-02，
+  NapCat 4.18.19）；2026-11-13 在 NapCat 4.18.41 上复测发送侧可用
+  （接口 retcode=0、对方客户端能看到指示器），以插件自主发送的形式恢复。
+
+## 验证
+- 新增 `tests/test_v430_typing_presence.py`（15 例：能力探测/首帧/补发/时限/
+  取消/不支持禁用/会话替换/接线）。
+- 配置 8 组 141 键。
+
 # v4.2.0（2026-11-11 · 公开合并版）
 
 本版把 4.1.9 之后的所有内部迭代合并为一个公开版本，不再逐次发版。

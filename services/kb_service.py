@@ -495,6 +495,14 @@ class KBService:
             return None
         rows = self._rows()
         if not any(str(row.get("content", "") or "").strip() for row in rows if isinstance(row, dict)):
+            # R8-F：这是唯一一条「静默关掉检索」的出口——有效语料为空时直接
+            # ready=False 返回 None，不写任何日志、不告诉用户原因（控制台只会
+            # 看到「检索没生效」）。补一条 debug，保证排障时能定位到语料池为空。
+            self._log(
+                "debug",
+                f"[HumanStyle] 知识库 {kb_name} 跳过同步：有效语料为空"
+                "（检查 style.enabled / 语料池 / custom_corpus_files）",
+            )
             self.ready[kb_name] = False
             return None
         self.kick_sync(kb_name, style_name)
@@ -706,8 +714,15 @@ class KBService:
                                 continue
                             try:
                                 await self._maybe_await(kb.delete_document(self._get_attr(doc, "doc_id", "")))
-                            except Exception:
-                                pass
+                            except Exception as exc:  # noqa: BLE001
+                                # R8-F：删除旧分块失败不阻断重传，但会让同一批
+                                # 语料在知识库里重复存在（检索命中重复示例）；
+                                # 旧实现 ``pass`` 完全无痕，改为 debug 留证。
+                                self._log(
+                                    "debug",
+                                    f"[HumanStyle] 知识库 {kb_name}{prefix} 旧分块删除失败"
+                                    f"（可能重复检索）: {exc}",
+                                )
                         self._log(
                             "info",
                             f"[HumanStyle] 知识库 {kb_name}{prefix} {reason}，已清除待重传",

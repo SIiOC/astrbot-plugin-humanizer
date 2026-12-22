@@ -231,8 +231,15 @@ class TestObservabilityModule(unittest.TestCase):
     def test_stats_keys_extracted_from_main(self):
         from humanizer_core.observability import EVENT_LABELS, STATS_KEYS
 
-        self.assertEqual(len(STATS_KEYS), 12)
+        # v4.3.9（R8）：原断言写死 len==12，新增计数键就得改测试。
+        # 真正有价值的契约是「两个清单必须同步」+「原有键一个都不能少」，
+        # 数字本身不是契约。改为下限断言。
+        self.assertGreaterEqual(len(STATS_KEYS), 12)
         self.assertEqual(set(EVENT_LABELS), set(STATS_KEYS))
+        # v4.3.9 新增的两个计数键必须在清单里（否则 MetricsSink.bump 会拒收）
+        for key in ("proactive_greeting_rejected", "typing_delay_skipped"):
+            self.assertIn(key, STATS_KEYS)
+            self.assertIn(key, EVENT_LABELS)
         source = (_ROOT / "main.py").read_text(encoding="utf-8")
         self.assertIn("from humanizer_core.observability import EVENT_LABELS, STATS_KEYS", source)
         self.assertIn("MetricsSink(STATS_KEYS, EVENT_LABELS, INJECT_KEYS)", source)

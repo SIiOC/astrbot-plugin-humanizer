@@ -19,12 +19,17 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from humanizer_core.emotion import cold_war_stage
+from humanizer_core.emotion import (
+    DEFAULT_COLD_WAR_THRESHOLDS_DAYS,
+    cold_war_stage,
+    parse_thresholds_days,
+)
 from humanizer_core.proactive import (
     arm_followup_decision,
     compute_next_delay,
@@ -37,6 +42,20 @@ from humanizer_core.proactive import (
 _TOPIC_KEEP_DAYS = 30
 
 
+class _RandIntAdapter:
+    """把注入的 randint 端口适配成 random.Random 形态（compute_next_delay 只用 randint）。
+
+    v4.3.9：让 `ProactiveState(randint=...)` 的注入真正决定常规重排间隔，
+    排程可离线复现（此前注入只影响追问延迟，常规间隔仍取全局 random）。
+    """
+
+    def __init__(self, randint_fn: Callable[[int, int], int]) -> None:
+        self._fn = randint_fn
+
+    def randint(self, a: int, b: int) -> int:  # noqa: D401 - 模拟 random.Random API
+        return int(self._fn(a, b))
+
+
 class ProactiveState:
     """持有主动消息运行时状态并负责其磁盘往返。"""
 
@@ -45,6 +64,12 @@ class ProactiveState:
         *,
         state_file: str | os.PathLike[str] | None = None,
         config_getter: Optional[Callable[..., Any]] = None,
+        # v4.3.1（A3）：emotion 组专用读取端口，签名 (key, default=None)->Any，
+        # 与 config_getter 相同。emotion_enable/emotion_cold_war/
+        # cold_war_thresholds_days 属 emotion 组，经 proactive 组 getter 读取
+        # 会恒回落默认（cold_withdraw 恒 False）。None 时回落 config_getter
+        # 保持向后兼容；main 侧注入 _emo getter。
+        emotion_config_getter: Optional[Callable[..., Any]] = None,
         logger: Any = None,
         clock: Callable[[], float] = time.time,
         randint: Callable[[int, int], int] | None = None,
@@ -54,6 +79,7 @@ class ProactiveState:
     ) -> None:
         self.state_file = Path(state_file) if state_file else None
         self._config = config_getter
+        self._emotion_config = emotion_config_getter  # v4.3.1（A3）
         self._logger = logger
         self._clock = clock
         self._randint = randint
@@ -87,6 +113,27 @@ class ProactiveState:
                 return default
         except Exception:  # noqa: BLE001
             return default
+
+    def _emo_value(self, key: str, default: Any) -> Any:
+        """v4.3.1（A3）：emotion 组键读取；未注入专用 getter 时回落 config_getter。
+
+        容错口径与 _cfg_value 逐字一致（TypeError 降级单参调用、异常回默认）。
+        """
+        getter = self._emotion_config
+        if getter is None:
+            return self._cfg_value(key, default)
+        try:
+            return getter(key, default)
+        except TypeError:
+            try:
+                return getter(key)
+            except Exception:  # noqa: BLE001
+                return default
+        except Exception:  # noqa: BLE001
+            return default
+
+    def _emo_bool(self, key: str, default: bool) -> bool:
+        return bool(self._emo_value(key, default))
 
     def _cfg_int(self, key: str, default: int) -> int:
         try:
@@ -197,6 +244,30 @@ class ProactiveState:
 
 
     # -- 调度状态操作（v4.0 Phase 6 第二片）-------------------------------
+    def _adaptive_delay(self, unanswered: int) -> int:
+        """未回复缩放后的下一周期（分钟）——三个重排入口共用（v4.3.9/R8-B）。
+
+        此前同一个 compute_next_delay_adaptive 调用块在三处逐字重复，且倍率
+        固定 min(n,3)（最高 1.9×），使 `proactive_silence_scale_cap_minutes`
+        在任何合理配置下都不可达（R7-B P1-3）。现统一为：
+        cap>0 → max_scale_steps=0（档数不预先封顶，由 cap 兜底）；
+        cap=0（不设上限）→ 传 None 保留旧的 3 档封顶，避免间隔无界放大。
+        """
+        enabled = self._cfg_bool("proactive_silence_scale_enable", True)
+        step = self._cfg_float("proactive_silence_scale_step", 0.3) if enabled else 0.0
+        cap = self._cfg_int("proactive_silence_scale_cap_minutes", 240)
+        # 注入的 randint 也要穿透到 compute_next_delay（此前该端口只影响追问延迟，
+        # 常规重排始终走全局 random → 排程不可复现、也无法离线断言具体分钟数）。
+        return compute_next_delay_adaptive(
+            self._cfg_int("silence_after_minutes", 45),
+            self._cfg_int("silence_fluctuation_minutes", 15),
+            int(unanswered or 0),
+            scale_step=step,
+            cap_minutes=cap,
+            max_scale_steps=0 if cap > 0 else None,
+            rng=_RandIntAdapter(self._rand) if self._randint is not None else None,
+        )
+
     def note_user_message(self, umo: str, now: float) -> float:
         """用户发言：清零未回复计数、记录最后发言、作废追问链、排下次触发。
 
@@ -209,15 +280,7 @@ class ProactiveState:
         # 用户回复 → 该会话待发追问链整体作废（追问只追"没回"）
         if umo in self.followups:
             self.followups.pop(umo, None)
-        delay_minutes = compute_next_delay_adaptive(
-            self._cfg_int("silence_after_minutes", 45),
-            self._cfg_int("silence_fluctuation_minutes", 15),
-            0,
-            scale_step=self._cfg_float("proactive_silence_scale_step", 0.3)
-            if self._cfg_bool("proactive_silence_scale_enable", True)
-            else 0.0,
-            cap_minutes=self._cfg_int("proactive_silence_scale_cap_minutes", 240),
-        )
+        delay_minutes = self._adaptive_delay(0)
         self.triggers[umo] = now + delay_minutes * 60
         return delay_minutes
 
@@ -226,14 +289,8 @@ class ProactiveState:
 
         返回延迟分钟数。与旧 `_proactive_loop` 内联计算逐字一致。
         """
-        delay_minutes = compute_next_delay_adaptive(
-            self._cfg_int("silence_after_minutes", 45),
-            self._cfg_int("silence_fluctuation_minutes", 15),
-            int(self.unanswered.get(umo, 0) or 0),
-            scale_step=self._cfg_float("proactive_silence_scale_step", 0.3)
-            if self._cfg_bool("proactive_silence_scale_enable", True)
-            else 0.0,
-            cap_minutes=self._cfg_int("proactive_silence_scale_cap_minutes", 240),
+        delay_minutes = self._adaptive_delay(
+            int(self.unanswered.get(umo, 0) or 0)
         )
         self.triggers[umo] = now + delay_minutes * 60
         return delay_minutes
@@ -252,20 +309,30 @@ class ProactiveState:
 
         返回新算出的延迟分钟数（供日志/测试）。
         """
-        delay_minutes = compute_next_delay_adaptive(
-            self._cfg_int("silence_after_minutes", 45),
-            self._cfg_int("silence_fluctuation_minutes", 15),
-            int(self.unanswered.get(umo, 0) or 0),
-            scale_step=self._cfg_float("proactive_silence_scale_step", 0.3)
-            if self._cfg_bool("proactive_silence_scale_enable", True)
-            else 0.0,
-            cap_minutes=self._cfg_int("proactive_silence_scale_cap_minutes", 240),
+        delay_minutes = self._adaptive_delay(
+            int(self.unanswered.get(umo, 0) or 0)
         )
         candidate = now + delay_minutes * 60
         existing = self.triggers.get(umo)
         if existing is None or candidate > float(existing):
             self.triggers[umo] = candidate
         return delay_minutes
+
+    def _cold_war_retention_seconds(self) -> float:
+        """v4.3.1（A1）：冷落弧线的保留窗口 =（最大阈值天数 + 1）× 86400。
+
+        阈值经 emotion getter 读 cold_war_thresholds_days，复用
+        emotion.parse_thresholds_days 的容错解析（非法/不足 2 档回落默认
+        1,3,7,14）；list/tuple 先归一成逗号串；NaN/Infinity 阈值剔除，
+        全非法时回落默认——保证保留窗口恒为有限正数。
+        """
+        raw = self._emo_value("cold_war_thresholds_days", "1,3,7,14")
+        if isinstance(raw, (list, tuple)):
+            raw = ",".join(str(x) for x in raw)
+        ths = [v for v in parse_thresholds_days(raw) if math.isfinite(v)]
+        if not ths:
+            ths = list(DEFAULT_COLD_WAR_THRESHOLDS_DAYS)
+        return (max(ths) + 1.0) * 86400.0
 
     def prune_stale(self, now: float, max_age_seconds: float = 24 * 3600) -> list[str]:
         """清理超过 max_age 未活动的会话跟踪条目；返回被清理的会话列表。
@@ -275,10 +342,19 @@ class ProactiveState:
         reschedule_next），主动开启时 `now - ts` 永远为负，死会话四表
         永不回收；只有功能关闭、触发时间停在过去时清理才碰巧生效。
         机器人自己持续发送的主动消息不算"活动"（那正是要回收的对象）。
+
+        v4.3.1（A1）：emotion_cold_war 开启时把有效 max_age 扩为
+        max(原值, 弧线最大阈值天数+1 天)——否则 24h 回收先于天级弧线
+        （首档 1 天、抽离 14 天）触发，沉默会话被整体回收、弧线永不可达，
+        且沉默 >24h 即永久停发（违背「抽离档也留极轻量触点」）。签名不变，
+        调用点无需修改；弧线关闭时行为与旧版逐字一致。
         """
+        effective_max_age = max_age_seconds
+        if self._emo_bool("emotion_cold_war", False):
+            effective_max_age = max(effective_max_age, self._cold_war_retention_seconds())
         stale = [
             umo for umo in set(self.triggers) | set(self.last_user_ts)
-            if now - float(self.last_user_ts.get(umo, 0.0)) > max_age_seconds
+            if now - float(self.last_user_ts.get(umo, 0.0)) > effective_max_age
         ]
         for umo in stale:
             self.triggers.pop(umo, None)
@@ -349,7 +425,8 @@ class ProactiveState:
         """
         if not self._cfg_bool("proactive_pout_on_unanswered", False):
             return
-        if not self._cfg_bool("emotion_enable", True):
+        # v4.3.1（A3）：emotion_enable 属 emotion 组，改经专用 getter 读取
+        if not self._emo_bool("emotion_enable", True):
             return
         if self._sulky_feed is None:
             return
@@ -364,7 +441,9 @@ class ProactiveState:
         与弧线"留极轻触点"的分寸一致，追问会打破它。仅在 emotion_cold_war
         开启且数据源（last_user_ts）可用时判定；任何异常回落 False（不干预）。
         """
-        if not self._cfg_bool("emotion_cold_war", False):
+        # v4.3.1（A3）：emotion_cold_war/cold_war_thresholds_days 属 emotion 组，
+        # 改经专用 getter 读取（此前经 proactive 组恒回落默认 → 恒 False）
+        if not self._emo_bool("emotion_cold_war", False):
             return False
         last_ts = self.last_user_ts.get(umo)
         if not last_ts:
@@ -374,7 +453,7 @@ class ProactiveState:
                 self._cold_withdraw_detector(
                     last_ts,
                     self._clock(),
-                    self._cfg_value("cold_war_thresholds_days", "1,3,7,14"),
+                    self._emo_value("cold_war_thresholds_days", "1,3,7,14"),
                 )
                 == "withdraw"
             )

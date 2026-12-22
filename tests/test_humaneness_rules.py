@@ -360,10 +360,14 @@ class TestBuiltinV390Tells(unittest.TestCase):
         self.assertFalse(HR._qc_violation("总之就这样", r))  # 无分隔标点（口语可接受，放行）
 
     def test_inject_count_within_render_cap(self):
-        enabled_inject = [
-            r for r in HR.BUILTIN_RULES if r["type"] == "inject" and r["enabled"]
-        ]
-        self.assertLessEqual(len(enabled_inject), HR.INJECT_MAX_RULES)
+        # v4.3.11：内置 inject 池增至 22 条（超过 20 封顶），运行时由
+        # select_inject_subset 按「S1/S2 核心恒注 + S3 轮换 2 条」渲染，
+        # 真正注入的子集始终 ≤ 封顶；这里断言实际渲染子集与渲染文本。
+        subset = HR.select_inject_subset(HR.BUILTIN_RULES, 0)
+        self.assertLessEqual(len(subset), HR.INJECT_MAX_RULES)
+        section = HR.render_inject_section(subset)
+        self.assertIn("不写作文收尾", section)
+        self.assertIn("克制工整排比", section)
 
     def test_inject_contents_within_char_cap(self):
         by_id = {r["id"]: r for r in HR.BUILTIN_RULES}
@@ -373,9 +377,67 @@ class TestBuiltinV390Tells(unittest.TestCase):
             )
 
     def test_render_contains_new_tells(self):
-        section = HR.render_inject_section(HR.BUILTIN_RULES)
+        section = HR.render_inject_section(HR.select_inject_subset(HR.BUILTIN_RULES, 0))
         self.assertIn("不写作文收尾", section)
         self.assertIn("克制工整排比", section)
+
+
+class TestBuiltinV4311NoUserFabrication(unittest.TestCase):
+    """v4.3.11：禁止替用户编造今天的行踪/位置/经历（实测案例驱动）。"""
+
+    RID = "builtin-no-user-fabrication"
+
+    def test_rule_present_inject_within_cap(self):
+        by_id = {r["id"]: r for r in HR.BUILTIN_RULES}
+        self.assertIn(self.RID, by_id)
+        rule = by_id[self.RID]
+        self.assertEqual(rule["type"], "inject")
+        self.assertTrue(rule["enabled"])
+        self.assertLessEqual(len(rule["content"]), HR.INJECT_MAX_CONTENT)
+
+    def test_migrate_adds_idempotently(self):
+        rules, added = HR.migrate_builtins([])
+        self.assertIn(self.RID, {r["id"] for r in rules})
+        self.assertEqual(added, len(HR.BUILTIN_RULES))
+        _, again = HR.migrate_builtins(rules)
+        self.assertEqual(again, 0)
+
+    def test_selected_as_core_every_turn(self):
+        for offset in (0, 1, 2, 3):
+            subset = HR.select_inject_subset(HR.BUILTIN_RULES, offset)
+            self.assertIn(self.RID, {r["id"] for r in subset})
+            section = HR.render_inject_section(subset)
+            self.assertIn("别替对方编", section)
+
+
+class TestBuiltinV4311PersonaNotShared(unittest.TestCase):
+    """v4.3.11 残余混淆源：人设/背景设定不得被当成共同经历。"""
+
+    RID = "builtin-persona-not-shared"
+
+    def test_rule_present_inject_within_cap(self):
+        by_id = {r["id"]: r for r in HR.BUILTIN_RULES}
+        self.assertIn(self.RID, by_id)
+        rule = by_id[self.RID]
+        self.assertEqual(rule["type"], "inject")
+        self.assertTrue(rule["enabled"])
+        self.assertLessEqual(len(rule["content"]), HR.INJECT_MAX_CONTENT)
+
+    def test_migrate_adds_idempotently(self):
+        rules, added = HR.migrate_builtins([])
+        self.assertIn(self.RID, {r["id"] for r in rules})
+        self.assertEqual(added, len(HR.BUILTIN_RULES))
+        _, again = HR.migrate_builtins(rules)
+        self.assertEqual(again, 0)
+
+    def test_selected_as_core_and_render_stays_capped(self):
+        for offset in (0, 1, 2, 3):
+            subset = HR.select_inject_subset(HR.BUILTIN_RULES, offset)
+            self.assertIn(self.RID, {r["id"] for r in subset})
+            self.assertLessEqual(len(subset), HR.INJECT_MAX_RULES)
+            section = HR.render_inject_section(subset)
+            self.assertIn("人设与背景设定只是角色资料", section)
+
 
 if __name__ == "__main__":
     unittest.main()

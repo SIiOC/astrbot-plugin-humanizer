@@ -84,7 +84,7 @@ export const routes: RouteRecordRaw[] = [
     component: StatsView,
     meta: {
       title: '统计',
-      subtitle: '规则清理、主动发送、分段、质检与打字延迟等累计次数',
+      subtitle: '规则清理、主动发送、质检与打字延迟等累计次数',
       icon: 'lucide:bar-chart-3',
       group: '调校排障',
       tone: 'amber',

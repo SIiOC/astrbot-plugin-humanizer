@@ -17,9 +17,13 @@ r"""astrbot_plugin_wanna_be_human 打包脚本（纯标准库，无第三方依�
 - 仅打包插件运行所需文件 + 前端源码（``webui/``），开发/测试/运行时垃圾一律排除：
 
   - 目录：``.git/``、``__pycache__/``、``.pytest_cache/``、``tests/``、``tools/``、``data/``、
-    ``webui/node_modules/``、``webui/dist/``（任意层级的 ``node_modules`` 也排除）
+    ``webui/node_modules/``、``webui/dist/``（任意层级的 ``node_modules`` 也排除）；
+    v4.3.1(S6) 起另排除 ``.github/`` 与 ``docs/research/``（保留 docs/CHANGELOG-archive.md）
   - 文件：``*.pyc`` / ``*.pyo``、``*.tmp``、``*.log``、``REFACTOR_PROGRESS.md``、``SEED_MANIFEST.json``、
-    ``pages/humanizer-console.bak*``、``package_plugin.py``（本脚本自身，开发用，不随包分发）
+    ``pages/humanizer-console.bak*``、``package_plugin.py``（本脚本自身，开发用，不随包分发）；
+    v4.3.1(S6) 起另排除 ``requirements-dev.txt`` 与任意层级的 ``.gitignore``
+  - 用户数据（v4.3.1 S5）：``corpora/`` 下仅种子 ``base.jsonl`` 随包，``styles/`` 下仅种子
+    ``默认风格.json`` 随包——回退模式写入插件目录的用户语料/档案一律排除
 
 脚本放在插件根目录而不是 ``tools/``，是为了避免"打包时排除 ``tools/`` 会把自己也排除"的自指问题。
 """
@@ -47,11 +51,26 @@ EXCLUDE_DIR_NAMES = {".git", "__pycache__", ".pytest_cache", "node_modules"}
 #: 仅在插件根目录跳过的顶层目录
 EXCLUDE_TOP_DIRS = {"tests", "tools", "data", "_verify"}
 
+#: v4.3.1(S6)：开发/CI 用顶层目录（不随包分发）
+EXCLUDE_DEV_TOP_DIRS = {".github"}
+
+#: v4.3.1(S5)：corpora 下仅内置种子语料随包；其余一律视为用户语料
+# （get_astrbot_plugin_data_path 失败的回退模式会把 user_corpus.jsonl 等
+# 写进插件目录，打包必须排除，防止私人语料随 zip 分发）
+SEED_CORPUS_FILES = {"base.jsonl"}
+
+#: v4.3.1(S5)：styles 下仅种子档案随包；用户提炼/导入的档案不随包分发
+SEED_STYLE_FILES = {"默认风格.json"}
+
 #: 任意层级都跳过的文件后缀
 EXCLUDE_FILE_SUFFIXES = {".pyc", ".pyo", ".tmp", ".log"}
 
 #: 仅在插件根目录跳过的文件
-EXCLUDE_TOP_FILES = {"REFACTOR_PROGRESS.md", "SEED_MANIFEST.json", "package_plugin.py"}
+EXCLUDE_TOP_FILES = {
+    "REFACTOR_PROGRESS.md", "SEED_MANIFEST.json", "package_plugin.py",
+    # v4.3.1(S6)：开发用文件不随包分发
+    "requirements-dev.txt",
+}
 
 #: pages/humanizer-console.bak-YYYYmmdd-HHMMSS 这类旧构建备份（文件或目录）
 BAK_PATTERN = re.compile(r"^pages/humanizer-console\.bak")
@@ -142,6 +161,14 @@ def collect_files() -> tuple[list[Path], list[tuple[str, str]]]:
             if rel_dir == Path(".") and name in EXCLUDE_TOP_DIRS:
                 excluded.append((rel + "/", "测试/工具/运行时数据目录"))
                 continue
+            # v4.3.1(S6)：开发/CI 目录与内部研究笔记不随包分发
+            # （docs/CHANGELOG-archive.md 保留——CHANGELOG 引用它）
+            if rel_dir == Path(".") and name in EXCLUDE_DEV_TOP_DIRS:
+                excluded.append((rel + "/", "开发/CI 目录（不随包分发）"))
+                continue
+            if rel == "docs/research":
+                excluded.append((rel + "/", "内部研究笔记（不随包分发）"))
+                continue
             if rel_dir.as_posix() == "webui" and name == "dist":
                 excluded.append((rel + "/", "前端构建产物（已发布到 pages/）"))
                 continue
@@ -161,8 +188,20 @@ def collect_files() -> tuple[list[Path], list[tuple[str, str]]]:
             if name in {"events.jsonl", "writer.lock", "state.json"}:
                 excluded.append((rel, "运行态成长数据（禁止分发）"))
                 continue
+            # v4.3.1(S5)：用户语料/非种子档案禁止分发——回退模式下它们可能
+            # 被写进插件目录（corpora/user_corpus.jsonl、styles/用户档案.json）
+            if rel_dir == Path("corpora") and name not in SEED_CORPUS_FILES:
+                excluded.append((rel, "用户语料（禁止分发）"))
+                continue
+            if rel_dir == Path("styles") and name not in SEED_STYLE_FILES:
+                excluded.append((rel, "非种子风格档案（用户数据，禁止分发）"))
+                continue
             if suffix in EXCLUDE_FILE_SUFFIXES:
                 excluded.append((rel, "缓存/临时/日志文件"))
+                continue
+            # v4.3.1(S6)：任意层级的 .gitignore 均为开发用文件（含 webui/）
+            if name == ".gitignore":
+                excluded.append((rel, "开发用文件（不随包分发）"))
                 continue
             if rel_dir == Path(".") and name in EXCLUDE_TOP_FILES:
                 excluded.append((rel, "开发用文件（不随包分发）"))

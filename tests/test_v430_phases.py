@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """v4.3.0 三阶段回归：发布隐私扫描 / 可观测性二期 / 配置与体验。"""
 
 import json
@@ -182,7 +182,7 @@ class TestSchemaAutofallback(unittest.TestCase):
         self.assertIn("active_style_autofallback", items)
         self.assertTrue(items["active_style_autofallback"]["default"])
         total = sum(len(group.get("items", {})) for group in schema.values())
-        self.assertEqual(total, 138, f"配置键总数应为 138，实际 {total}")
+        self.assertEqual(total, 141, f"配置键总数应为 141，实际 {total}")
 
 
 if __name__ == "__main__":

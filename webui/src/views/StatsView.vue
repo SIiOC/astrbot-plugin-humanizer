@@ -45,7 +45,7 @@ const stats = computed(() => [
   { label: '主动让位', value: String(statsData.value.proactive_interject_dropped ?? 0), icon: 'lucide:hand', tone: 'orange', sub: '生成期间用户发言，本次不发送' },
   { label: '质检命中消息', value: String(statsData.value.qc_hits ?? 0), icon: 'lucide:scan-search', tone: 'violet', sub: '命中至少一条规则的消息数（仅记录）' },
   { label: '质检检查消息', value: String(statsData.value.qc_checked ?? 0), icon: 'lucide:clipboard-check', tone: 'teal', sub: '执行过质检的消息数' },
-  { label: '分段发送', value: String(statsData.value.split_sent ?? 0), icon: 'lucide:split', tone: 'cyan' },
+  { label: '分段发送（历史）', value: String(statsData.value.split_sent ?? 0), icon: 'lucide:split', tone: 'cyan', sub: 'v4.2.0 起停用，仅历史累计' },
   { label: '打字延迟生效', value: String(statsData.value.typing_delay_applied ?? 0), icon: 'lucide:keyboard', tone: 'green' },
   { label: '防抖合并', value: String(statsData.value.debounce_merged ?? 0), icon: 'lucide:layers', tone: 'indigo' },
   { label: '质检命中规则', value: String(statsData.value.qc_rule_hits ?? 0), icon: 'lucide:scan-search', tone: 'violet', sub: '命中规则条数（一条消息可中多条）' },

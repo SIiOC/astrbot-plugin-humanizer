@@ -97,7 +97,15 @@ class LangMirrorState:
                 loaded = {
                     k: v for k, v in (profs or {}).items() if isinstance(v, dict)
                 }
-            except Exception:  # noqa: BLE001
+            except Exception as e:  # noqa: BLE001
+                # R8-F：损坏即整表归零，此前完全静默——用户的语言画像会像
+                # 「从未采集过」一样消失，日志里没有任何线索。按 warning 留证
+                # （只记一次，load 在启动/重载时调用，不是热路径）。
+                self._log(
+                    "warning",
+                    f"[Humanizer] 语言画像文件读取失败，按空表继续"
+                    f"（原文件保留，未删除）: {e}",
+                )
                 loaded = {}
         self.profiles.clear()
         self.profiles.update(loaded)

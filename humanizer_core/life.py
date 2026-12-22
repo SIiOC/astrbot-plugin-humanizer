@@ -20,16 +20,18 @@ import re
 from dataclasses import dataclass
 from datetime import datetime
 
-# 一天中自然时段（与 proactive.py 保持一致，独立维护避免循环依赖）
-_NATURAL_SLOTS = (
-    (0, 5, "深夜"),
-    (5, 8, "凌晨"),
-    (8, 11, "上午"),
-    (11, 13, "中午"),
-    (13, 17, "下午"),
-    (17, 19, "傍晚"),
-    (19, 23, "晚上"),
-    (23, 24, "深夜"),
+# 一天中自然时段。
+# v4.3.1（A5）：统一引用 time_flow 的单一事实源。旧独立表（0-5 深夜/
+# 5-8 凌晨/8-11 上午…）与 proactive/time_flow（0-6 凌晨/6-9 早上…）分歧，
+# 注释却称「与 proactive.py 保持一致」；两块可同注一个 prompt 致时段自相
+# 矛盾。time_flow 仅在函数体内惰性导入 life，模块级引用无循环依赖。
+# 此处保留本模块既有 (起始小时, 结束小时, 名称) 元组形态，边界与
+# time_flow._NATURAL_SLOTS（分钟口径）逐段同构。
+from .time_flow import _NATURAL_SLOTS as _TIMELINE_SLOTS
+
+_NATURAL_SLOTS = tuple(
+    (start // 60, end // 60, name)
+    for name, (start, end) in _TIMELINE_SLOTS.items()
 )
 
 _WEEKDAY_CN = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
@@ -154,7 +156,11 @@ def mood_for_day(now: datetime, pool: tuple[str, ...] = DEFAULT_MOOD_POOL) -> st
 
 
 def time_slot_of(now: datetime) -> str:
-    """返回当前时刻的自然时段名（凌晨/早上/上午/中午/下午/傍晚/晚上/深夜）。"""
+    """返回当前时刻的自然时段名（凌晨/早上/上午/中午/下午/傍晚/晚上/深夜）。
+
+    v4.3.1（A5）：时段表与 time_flow.section_of / proactive.time_slot_of
+    同源（单一事实源），任意时刻三处归属一致。
+    """
     minute = now.hour * 60 + now.minute
     for start, end, name in _NATURAL_SLOTS:
         if start * 60 <= minute < end * 60:

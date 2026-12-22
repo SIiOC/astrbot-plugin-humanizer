@@ -137,15 +137,26 @@ class TestProactiveCronEventBound(unittest.TestCase):
         )
 
     def test_guard_read_is_outside_pipeline_branch(self):
-        """读取 cron_event 的语句不得位于 `if HAS_AGENT_PIPELINE:` 体内。"""
+        """读取 cron_event 的语句不得位于 `if HAS_AGENT_PIPELINE:` 体内。
+
+        v4.3.9（R8）：条件可能写成 `HAS_AGENT_PIPELINE and not self._pipeline_broken`
+        （熔断判断），此时 AST 的 test 是 BoolOp 而非 Name。匹配逻辑随之放宽，
+        但断言本体（护栏读取不得在内层）不变。
+        """
         fn = self._proactive_chat()
         guarded = None
         for n in ast.walk(fn):
-            if (
-                isinstance(n, ast.If)
-                and isinstance(n.test, ast.Name)
-                and n.test.id == "HAS_AGENT_PIPELINE"
-            ):
+            if not isinstance(n, ast.If):
+                continue
+            test = n.test
+            names: list[str] = []
+            if isinstance(test, ast.Name):
+                names = [test.id]
+            elif isinstance(test, ast.BoolOp):
+                names = [
+                    v.id for v in test.values if isinstance(v, ast.Name)
+                ]
+            if "HAS_AGENT_PIPELINE" in names:
                 guarded = n
                 break
         self.assertIsNotNone(guarded, "应存在 `if HAS_AGENT_PIPELINE:` 分支")
@@ -337,34 +348,34 @@ class TestGroupMergeRenamedKeyNotDuplicated(unittest.TestCase):
     """v4.0.2：改名键搬运后不得在目标组以旧名再兜底抄一份（同义键并存）。
 
     v4.0.1 修复的回归钉子——此前只测「未知键存活」，未测「改名键不双写」。
-    改名例：commitments.extract_model → proactive.commitments_extract_model。
+    v4.3.2 起 commitments 功能已下线（其键全部移除），改用仍存活的
+    life.extract_model → time.life_extract_model 验证同一性质。
     """
 
     def test_renamed_key_not_duplicated(self):
         from humanizer_core.config_migrate import migrate_group_merges
 
-        cfg = {"commitments": {"extract_model": "cm", "extract_timeout": 90}}
+        cfg = {"life": {"extract_model": "cm", "prompt_template": "pt"}}
         self.assertTrue(migrate_group_merges(cfg))
-        proactive = cfg["proactive"]
-        self.assertEqual(proactive["commitments_extract_model"], "cm")
-        self.assertEqual(proactive["commitments_extract_timeout"], 90)
-        self.assertNotIn("extract_model", proactive, "旧名不得兜底搬入（同义键并存）")
-        self.assertNotIn("extract_timeout", proactive)
-        self.assertNotIn("commitments", cfg)
+        time_group = cfg["time"]
+        self.assertEqual(time_group["life_extract_model"], "cm")
+        self.assertEqual(time_group["prompt_template"], "pt")
+        self.assertNotIn("extract_model", time_group, "旧名不得兜底搬入（同义键并存）")
+        self.assertNotIn("life", cfg)
 
     def test_renamed_and_kept_name_mix(self):
-        """同组内改名键（extract_model）与保名键（llm_confirm）混合：都不双写。"""
+        """同组内改名键（extract_model）与保名键（schedule）混合：都不双写。"""
         from humanizer_core.config_migrate import migrate_group_merges
 
-        cfg = {"commitments": {"llm_confirm": True, "extract_model": "m2"}}
+        cfg = {"life": {"schedule": "sched", "extract_model": "m2"}}
         migrate_group_merges(cfg)
-        proactive = cfg["proactive"]
-        self.assertEqual(proactive["llm_confirm"], True)
-        self.assertEqual(proactive["commitments_extract_model"], "m2")
-        self.assertNotIn("extract_model", proactive)
+        time_group = cfg["time"]
+        self.assertEqual(time_group["schedule"], "sched")
+        self.assertEqual(time_group["life_extract_model"], "m2")
+        self.assertNotIn("extract_model", time_group)
 
     def test_life_extract_model_rename(self):
-        """life.extract_model → time.life_extract_model（另一改名例，防单点覆盖）。"""
+        """life.extract_model → time.life_extract_model（改名例，防单点覆盖）。"""
         from humanizer_core.config_migrate import migrate_group_merges
 
         cfg = {"life": {"extract_model": "lm"}}
@@ -376,11 +387,11 @@ class TestGroupMergeRenamedKeyNotDuplicated(unittest.TestCase):
         """改名的同时未知键照旧兜底（两机制互不吞噬）。"""
         from humanizer_core.config_migrate import migrate_group_merges
 
-        cfg = {"commitments": {"extract_model": "cm", "brand_new_key": 1}}
+        cfg = {"life": {"extract_model": "cm", "brand_new_key": 1}}
         migrate_group_merges(cfg)
-        proactive = cfg["proactive"]
-        self.assertEqual(proactive["commitments_extract_model"], "cm")
-        self.assertEqual(proactive["brand_new_key"], 1)
+        time_group = cfg["time"]
+        self.assertEqual(time_group["life_extract_model"], "cm")
+        self.assertEqual(time_group["brand_new_key"], 1)
 
 
 class TestDeadCodeRemoved(unittest.TestCase):

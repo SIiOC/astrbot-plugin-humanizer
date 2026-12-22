@@ -3,13 +3,14 @@
 """发布前敏感内容扫描（v4.2.0，纯标准库）。
 
 在打 zip / 推送 / 提交市场之前，检查「将要发布的内容」是否意外带入：
-- 本机绝对路径（``C:\\Users\\...``、``E:\\ai\\...`` 等）
+- 本机绝对路径（``C:\\Users\\...``、``E:\\ai\\...`` 等）与 UNC 网络路径（v4.3.1 S8）
 - 凭据/密钥（GitHub token、AWS key、私钥头、``sk-`` API key）
 - 运行时数据与私人语料（``data/``、``user_corpus.jsonl``、``stats.json`` 等）
 - 打包策略排除项（``tests/``、``tools/``、``node_modules/``）混入 zip
 
 默认扫描 ``package_plugin.collect_files()`` 的打包清单——与真正发布的文件
-完全一致；也可直接扫描已有 zip（``--zip``）。
+完全一致；也可直接扫描已有 zip（``--zip``）。v4.3.1(S5) 起默认模式同样套用
+文件名/目录策略；(S8) 无后缀点文件纳入文本扫描、>5MB 文件记录提示项。
 
 用法::
 
@@ -34,6 +35,12 @@ PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 
 #: 盘符绝对路径（如 E:\ai\... / C:/Users/...）
 ABSOLUTE_PATH = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s\"'`<>|]*")
+#: v4.3.1(S8)：UNC 网络路径（双反斜杠开头，服务器名\共享名）。
+#: 共享名首字符不得为反斜杠——排除压缩 JS 里 \\uXXXX/\\xNN 转义序列的误报
+#: （\\ufe20-\\ufe2f 之类不是 UNC）。
+UNC_PATH = re.compile(
+    r"(?<![A-Za-z0-9_])\\\\[A-Za-z0-9._-]+\\[^\\\s\"'`<>|][^\s\"'`<>|]*"
+)
 #: 用户主目录路径
 HOME_PATH = re.compile(r"(?:C:[\\/]Users[\\/]|/home/[^/\s\"']+/|~/\.)")
 #: 凭据/密钥特征
@@ -53,6 +60,9 @@ FORBIDDEN_ZIP_DIRS = (
     "node_modules/",
     ".git/",
     ".pytest_cache/",
+    # v4.3.1(S6)：开发/CI 与内部研究笔记不随包分发
+    ".github/",
+    "docs/research/",
 )
 #: zip 中不应出现的文件（运行态/开发用）
 FORBIDDEN_ZIP_NAMES = (
@@ -65,6 +75,9 @@ FORBIDDEN_ZIP_NAMES = (
     "proactive_state.json",
     "time_state.json",
     "cmd_config.json",
+    # v4.3.1(S6)：开发用文件不随包分发
+    "requirements-dev.txt",
+    ".gitignore",
 )
 #: 只对这些后缀做文本扫描（其余按二进制跳过，避免噪声）
 TEXT_SUFFIXES = {
@@ -101,7 +114,12 @@ def _excerpt(text: str, start: int, end: int, kind: str) -> str:
 def scan_text(name: str, text: str) -> list[dict]:
     """扫描一段文本，返回命中列表（纯函数，便于单测）。"""
     findings: list[dict] = []
-    for kind, pattern in (("absolute_path", ABSOLUTE_PATH), ("home_path", HOME_PATH)):
+    # v4.3.1(S8)：路径类命中含 UNC（unc_path）
+    for kind, pattern in (
+        ("absolute_path", ABSOLUTE_PATH),
+        ("home_path", HOME_PATH),
+        ("unc_path", UNC_PATH),
+    ):
         for match in pattern.finditer(text):
             findings.append(
                 {
@@ -125,16 +143,31 @@ def scan_text(name: str, text: str) -> list[dict]:
 
 
 def scan_file(path: Path, name: str | None = None) -> list[dict]:
-    """扫描一个文本文件；二进制/不可解码文件跳过。"""
+    """扫描一个文本文件；二进制/不可解码文件跳过。
+
+    v4.3.1(S8)：无后缀点文件（.env 等）纳入文本扫描；>5MB 不再静默跳过，
+    改为记录 large_file_skipped 提示项供人工核查。
+    """
     display = name or str(path)
-    if path.suffix.lower() not in TEXT_SUFFIXES and path.name not in {
-        "LICENSE",
-        ".gitignore",
-    }:
+    # 点文件（.env/.npmrc/.gitignore 等）常是凭据/配置载体，一律按文本尝试
+    is_dotfile = path.name.startswith(".")
+    if (
+        path.suffix.lower() not in TEXT_SUFFIXES
+        and not is_dotfile
+        and path.name not in {"LICENSE"}
+    ):
         return []
     try:
-        if path.stat().st_size > 5 * 1024 * 1024:
-            return []
+        size = path.stat().st_size
+        if size > 5 * 1024 * 1024:
+            return [
+                {
+                    "path": display,
+                    "line": None,
+                    "kind": "large_file_skipped",
+                    "excerpt": f"文件超过 5MB（{size} 字节），未做文本扫描，请人工核查",
+                }
+            ]
         text = path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
         return []
@@ -142,7 +175,12 @@ def scan_file(path: Path, name: str | None = None) -> list[dict]:
 
 
 def scan_release_files(root: Path | None = None) -> list[dict]:
-    """扫描 package_plugin 的打包清单（默认插件根目录）。"""
+    """扫描 package_plugin 的打包清单（默认插件根目录）。
+
+    v4.3.1(S5)：默认清单扫描同时套用 --zip 模式的文件名/目录策略
+    （FORBIDDEN_ZIP_DIRS / FORBIDDEN_ZIP_NAMES）——此前仅 --zip 生效，
+    回退模式或工作副本被污染时私人语料入清单而门禁不报。
+    """
     base = Path(root) if root else PLUGIN_ROOT
     sys.path.insert(0, str(base))
     try:
@@ -153,6 +191,16 @@ def scan_release_files(root: Path | None = None) -> list[dict]:
     findings: list[dict] = []
     for path in files:
         rel = path.relative_to(base).as_posix()
+        kind = _zip_name_is_forbidden(rel)
+        if kind:
+            findings.append(
+                {
+                    "path": rel,
+                    "line": None,
+                    "kind": kind,
+                    "excerpt": "发布包不应包含该路径（打包排除规则失效）",
+                }
+            )
         findings.extend(scan_file(path, rel))
     return findings
 
@@ -202,10 +250,19 @@ def scan_zip(zip_path: Path, expected_top: str = "astrbot_plugin_wanna_be_human/
                     }
                 )
             suffix = Path(name).suffix.lower()
-            if suffix not in TEXT_SUFFIXES:
+            # v4.3.1(S8)：点文件与 scan_file 同口径纳入文本扫描
+            if suffix not in TEXT_SUFFIXES and not Path(name).name.startswith("."):
                 continue
             try:
                 if info.file_size > 5 * 1024 * 1024:
+                    findings.append(
+                        {
+                            "path": name,
+                            "line": None,
+                            "kind": "large_file_skipped",
+                            "excerpt": f"文件超过 5MB（{info.file_size} 字节），未做文本扫描，请人工核查",
+                        }
+                    )
                     continue
                 text = zf.read(info).decode("utf-8")
             except (UnicodeDecodeError, RuntimeError):

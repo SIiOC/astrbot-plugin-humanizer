@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """v4.1.0 功能裁剪 + 发送链修复的回归钉子（AST 契约，不 import main）。
 
 覆盖：
@@ -78,7 +78,7 @@ class TestTrimmedFeatures(unittest.TestCase):
             "配置分组应为 8 组（新增默认关闭的 growth）",
         )
         total = sum(len(v.get("items") or {}) for v in d.values())
-        self.assertEqual(total, 138, f"配置键应为 138（新增 6 个 growth 键），实际 {total}")
+        self.assertEqual(total, 141, f"配置键应为 141（新增 3 个输入状态键），实际 {total}")
         hum = d["humanize"]["items"]
         self.assertEqual(set(hum), {"enabled", "remove_emoji", "min_length", "debug"})
         pro = d["proactive"]["items"]

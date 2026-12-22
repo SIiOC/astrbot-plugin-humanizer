@@ -124,8 +124,11 @@ def build_diary(
     totals = {key: sum(row[key] for row in day_rows) for key in _DAY_KEYS}
     active_days = sum(1 for row in day_rows if row["user_turns"] + row["bot_turns"] > 0)
 
-    # Friendly current streak: consecutive active days ending today; if today has
-    # no activity yet, a streak ending yesterday is still shown as current.
+    # Friendly current streak: consecutive active days ending today. Exactly one
+    # empty day is tolerated — today, and only today — so a streak that ended
+    # yesterday still displays while today has no activity yet (R8-F：旧注释写成
+    # "a streak ending yesterday is still shown as current"，读起来像无限回退；
+    # 实现只放行最后一天，昨天再空就 break，注释与行为此前不一致）。
     streak = 0
     for index in range(len(day_rows) - 1, -1, -1):
         row = day_rows[index]

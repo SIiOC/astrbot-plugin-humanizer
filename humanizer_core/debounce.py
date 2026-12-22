@@ -195,6 +195,9 @@ class DebounceEngine:
         session["pending_wait"] = duration
         session["last_wait"] = duration
         session["timer_started_at"] = self._now()
+        # v4.3.9（R8-E F4）：重新计时即离开输入状态，暂停快照随之作废。
+        # 不清理会让下一轮 pause/resume 用到上一轮的陈旧剩余值。
+        session.pop("paused_remaining", None)
         session["timer_task"] = asyncio.create_task(
             self._timer_coroutine(session, duration)
         )
@@ -347,10 +350,23 @@ class DebounceEngine:
 
         保护时长受会话硬死线约束（min(max_typing_wait, 硬死线余量)），
         超过硬死线则直接结算。重复通知会续期保护，但同样受硬死线钳制。
+
+        v4.3.9（R8-E F4 修复）：首次进入输入状态时快照「被打断前的剩余等待」
+        存进 ``paused_remaining``。旧实现不快照，resume 只能用
+        ``pending_wait - (now - timer_started_at)`` 现算，而这两个字段在
+        ``_cancel_timer`` 之后仍是**暂停前**的旧值，暂停时长被重复计入 →
+        剩余恒为负 → 恒回落 RESUME_MIN_WAIT(0.5s)，"恢复剩余等待"形同虚设。
+        续期（已在输入状态）不再重算，沿用首次快照。
         """
         session = self.sessions.get(uid)
         if session is None:
             return None
+        if not session.get("is_typing"):
+            elapsed_since_arm = self._now() - session.get(
+                "timer_started_at", self._now()
+            )
+            remaining = session.get("pending_wait", 0.0) - elapsed_since_arm
+            session["paused_remaining"] = max(remaining, RESUME_MIN_WAIT)
         session["is_typing"] = True
         remaining_total = self.max_session_wait - (self._now() - session["started_at"])
         protection = min(max_typing_wait, remaining_total)
@@ -367,16 +383,43 @@ class DebounceEngine:
         """离开"正在输入"状态：恢复被打断前的剩余等待。
 
         仅在确实处于输入状态时生效（天然过滤重复的停止输入通知）。
+
+        v4.3.9（R8-E F4）：优先取 ``pause_for_typing`` 快照的剩余等待
+        （从当前时刻起重新计时），不再用事后推算的陈旧字段。旧会话没有
+        该字段时退回原算法，保持向后兼容。
         """
         session = self.sessions.get(uid)
         if session is None or not session.get("is_typing"):
             return None
         session["is_typing"] = False
-        elapsed_since_arm = self._now() - session.get("timer_started_at", self._now())
-        remaining = session.get("pending_wait", 0.0) - elapsed_since_arm
-        wait = max(remaining, RESUME_MIN_WAIT)
+        if "paused_remaining" in session:
+            wait = max(float(session.pop("paused_remaining") or 0.0), RESUME_MIN_WAIT)
+        else:
+            elapsed_since_arm = self._now() - session.get(
+                "timer_started_at", self._now()
+            )
+            remaining = session.get("pending_wait", 0.0) - elapsed_since_arm
+            wait = max(remaining, RESUME_MIN_WAIT)
         self._arm_timer(session, wait)
         return wait
+
+    def wait_ceiling(self) -> dict:
+        """当前引擎实际生效的等待上限（v4.3.9，供控制台诊断）。
+
+        ``pause_for_typing`` 的保护时长只被 ``max_session_wait`` 约束，
+        不受 ``adaptive_max_total_wait`` 影响——两者配置不一致时，用户设的
+        「自适应最长总等待」会被「正在输入」保护计时器突破。这里把事实
+        暴露成字段，便于控制台提示。
+        """
+        return {
+            "adaptive_max_total_wait": self.adaptive_max_total_wait,
+            "max_session_wait": self.max_session_wait,
+            "typing_protection_capped_by": "max_session_wait",
+            "typing_protection_can_exceed_adaptive": (
+                self.max_session_wait > self.adaptive_max_total_wait
+            ),
+            "effective_session_deadline": self.max_session_wait,
+        }
 
     # ---------------- 等待与收尾 ----------------
 

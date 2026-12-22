@@ -37,12 +37,11 @@ _OLD_TOP_KEYS = (
 # 各分组包含的键
 _HUMANIZE_KEYS = (
     "enabled",
-    "enable_llm_rewrite",
-    "rewrite_model",
+    # v4.3.2（P3）：enable_llm_rewrite / rewrite_model / remove_reasoning /
+    # max_chars 对应功能已于 v4.1.0 移除、schema 亦无这些键——迁移不再搬它们，
+    # 否则写进配置后宿主下次加载又会当死键剥离（迁移清单与 schema 不同步）。
     "remove_emoji",
-    "remove_reasoning",
     "min_length",
-    "max_chars",
     "debug",
 )
 _PROACTIVE_KEYS = (
@@ -160,6 +159,41 @@ _GROUP_MERGE_OR = [
     ("life", "debug", "time", "debug"),
 ]
 
+# v4.3.2（P3）：已经下线功能对应的死键——迁移（含兜底搬运）不得写入；
+# 历史残留也在迁移收尾时清掉，否则宿主下次加载仍会把它们当 schema 外键剥离。
+_DEAD_KEYS = {
+    "humanize": (
+        "enable_llm_rewrite",
+        "rewrite_model",
+        "remove_reasoning",
+        "max_chars",
+    ),
+    "proactive": (
+        "commitments_enable",
+        "commitments_track_groups",
+        "llm_confirm",
+        "inject_in_chat",
+        "remind_grace_days",
+        "commitments_extract_model",
+        "commitments_extract_timeout",
+        "commitments_debug",
+    ),
+}
+
+
+def _strip_dead_keys(config: dict) -> bool:
+    """v4.3.2（P3）：清理已下线功能的死键；返回是否发生变更。"""
+    changed = False
+    for group, keys in _DEAD_KEYS.items():
+        bucket = config.get(group)
+        if not isinstance(bucket, dict):
+            continue
+        for key in keys:
+            if key in bucket:
+                bucket.pop(key, None)
+                changed = True
+    return changed
+
 # 迁移完成后应消失的源组
 _GROUP_MERGE_SOURCES = ("humaneness", "life", "debounce", "send_discipline", "commitments")
 
@@ -239,4 +273,81 @@ def migrate_group_merges(config: dict) -> bool:
         if sg in config:
             config.pop(sg, None)
             changed = True
+    # v4.3.2（P3）：迁移收尾清理死键（兜底搬运可能把它们重新写回配置）
+    changed |= _strip_dead_keys(config)
     return changed
+
+
+def merge_legacy_raw(config: dict, raw: dict) -> bool:
+    """v4.3.1（F1）：把 import 期捕获的原始配置旧键注回被宿主剥离的 config。
+
+    背景：宿主 star_manager 先导入插件模块、后创建 AstrBotConfig；
+    AstrBotConfig.check_config_integrity 会把 schema 外的旧扁平键/旧组
+    剥离并立即落盘，插件 __init__ 里的 migrate_* 链拿到的已是剥离后的
+    配置（迁移恒为空操作，跳级升级静默重置用户设置）。本函数消费
+    import 期捕获的原始配置 raw：
+
+    1. 旧扁平键（_OLD_TOP_KEYS）与旧组（_GROUP_MERGE_SOURCES）注入
+       config 缺失处（不覆盖 config 已有值）；
+    2. 移除被宿主默认值填充的新键——判据：raw 的对应新组里没有该新键，
+       说明用户从未显式保存过它，config 里的现值必为宿主填的 schema
+       默认值；移除后既有迁移的「目标键不存在才搬」才能把旧用户值搬入。
+       raw 新组里存在的新键是用户新设置，保留（迁移不覆盖）；
+    3. 依次调用既有 migrate_flat_to_groups / migrate_proactive_key_names /
+       migrate_group_merges 完成迁移。
+
+    就地修改 config；返回是否发生了注入或迁移。纯函数、不依赖 astrbot。
+    已迁移配置（raw 无旧键）调用为无操作，返回 False。
+    """
+    if not isinstance(config, dict) or not isinstance(raw, dict):
+        return False
+
+    injected = False
+    # 1) 旧扁平键注入缺失处
+    for key in _OLD_TOP_KEYS:
+        if key in raw and key not in config:
+            config[key] = raw[key]
+            injected = True
+    # 1) 旧组注入缺失处（整组缺失则拷贝；组存在则补缺失键）
+    for group in _GROUP_MERGE_SOURCES:
+        src = raw.get(group)
+        if not isinstance(src, dict):
+            continue
+        dst = config.get(group)
+        if not isinstance(dst, dict):
+            config[group] = dict(src)
+            injected = True
+            continue
+        for k, v in src.items():
+            if k not in dst:
+                dst[k] = v
+                injected = True
+
+    # 2) 移除宿主默认值填充的新键（仅当 raw 有对应旧键、且 raw 新组无该新键）
+    for (sg, sk), (dg, dk) in _GROUP_MERGE_MOVES.items():
+        src = raw.get(sg)
+        if not isinstance(src, dict) or sk not in src:
+            continue
+        raw_dst = raw.get(dg)
+        if isinstance(raw_dst, dict) and dk in raw_dst:
+            continue  # 用户显式保存过新键：尊重用户新设置
+        dst = config.get(dg)
+        if isinstance(dst, dict):
+            dst.pop(dk, None)
+    # idle_* → silence_* 改名同理（旧键可能在顶层扁平或 proactive 组内）
+    raw_proactive = raw.get("proactive")
+    if not isinstance(raw_proactive, dict):
+        raw_proactive = {}
+    dst = config.get("proactive")
+    if isinstance(dst, dict):
+        for old, new in _PROACTIVE_KEY_RENAMES.items():
+            has_old = old in raw or old in raw_proactive
+            has_new = new in raw or new in raw_proactive
+            if has_old and not has_new:
+                dst.pop(new, None)
+
+    # 3) 既有迁移链（顺序与 main.__init__ 一致）
+    changed = migrate_flat_to_groups(config)
+    changed |= migrate_proactive_key_names(config)
+    changed |= migrate_group_merges(config)
+    return bool(injected or changed)

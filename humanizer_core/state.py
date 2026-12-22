@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import uuid
 from pathlib import Path
 
 from astrbot.api import logger
@@ -25,9 +26,18 @@ _HISTORY_FILE_RE = re.compile(r"life_state_(\d{4}\.\d{2}\.\d{2})\.json$")
 
 def _atomic_write_json(path: Path, payload) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
+    # v4.3.1(FS2)：tmp 名带 pid+随机后缀——固定 .tmp 名在热重载重叠/跨进程
+    # 并发窗口内理论上可互相覆写；唯一后缀消除碰撞，失败时清理残留。
+    tmp = path.with_suffix(path.suffix + f".{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
 
 
 def _history_name(date: str) -> str:
@@ -244,7 +254,11 @@ class LifeStateStore:
         return out
 
     def archive_before_generation(self, target_date: str) -> None:
-        """当前状态不是目标日期时，归档进 history 并清空当日文件。"""
+        """当前状态不是目标日期时，归档进 history 并清空当日文件。
+
+        v4.3.1(F3)：归档**成功后**才清当日——写失败（磁盘满/权限）时
+        保留当日文件与内存状态并告警，下次生成前再试，避免既未归档又被删。
+        """
         cur = self._data
         if cur is None or cur.date == target_date:
             return
@@ -254,7 +268,8 @@ class LifeStateStore:
                 self._history_dir / _history_name(cur.date), cur.to_dict()
             )
         except Exception as e:
-            logger.warning(f"[Humanizer] life_state 归档失败: {e}")
+            logger.warning(f"[Humanizer] life_state 归档失败（保留当日文件）: {e}")
+            return
         self._data = None
         try:
             self._path.unlink(missing_ok=True)
