@@ -21,6 +21,8 @@ STATS_KEYS: tuple[str, ...] = (
     "qc_rule_hits",
     "proactive_failed",
     "proactive_timeout",
+    # v4.3.13（P2）：补齐模型 role=err 错误响应计数（此前未注册进 STATS_KEYS 被静默丢弃）
+    "proactive_model_error",
     # v4.3.9（R8-B）：被自身问候质检拦下的条数。此前 pipeline 路径被拦不计
     # 任何计数、轻量路径记在 proactive_failed 里，导致「质检误杀多少条」不可观测。
     "proactive_greeting_rejected",
@@ -44,6 +46,7 @@ EVENT_LABELS: dict[str, tuple[str, str]] = {
     "qc_rule_hits": ("质检", "规则质检命中条数"),
     "proactive_failed": ("主动", "主动消息生成/发送失败"),
     "proactive_timeout": ("主动", "主动消息生成超时"),
+    "proactive_model_error": ("主动", "主动消息模型返回错误响应"),
     "proactive_greeting_rejected": ("主动", "主动消息被自身质检拦下（非发送失败）"),
 }
 

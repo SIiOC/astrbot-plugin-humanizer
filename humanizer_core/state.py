@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import uuid
@@ -46,15 +47,10 @@ def _history_name(date: str) -> str:
 
 class TimeStateStore:
     """time_state.json —— v3: {"version": 3, "last_seen": {...},
-    "first_seen": {...}, "user_seen": {...}, "ai_seen": {...}}。
+    "user_seen": {...}, "ai_seen": {...}}。
 
-    v3.7.0 起带 first_seen（相识起点，供「认识第 N 天」注入）；v3.8.0 起
-    带 user_seen/ai_seen 双向打点（供「对方/你最后发言 X」注入）——last_seen
-    语义不变（用户与 Bot 任一活动的合并最大值），旧调用方零改动。
-
-    兼容读写：load() 只回 last_seen；first_seen 走 load_first_seen()，
-    双向表走 load_sides()——v1/v2 文件/缺键返回空表（回填逻辑在调用方：
-    first 拿 last 兜底；user 拿 last 兜底，ai 侧无依据不回填，等真实记账收敛）。
+    last_seen 为用户与 Bot 任一活动的合并最大值；user_seen/ai_seen 为双向打点。
+    兼容旧文件（忽略已移除的 first_seen 字段）。
     """
 
     def __init__(self, path: Path):
@@ -72,15 +68,19 @@ class TimeStateStore:
         out: dict[str, float] = {}
         if isinstance(mapping, dict):
             for k, v in mapping.items():
-                if isinstance(k, str) and k and isinstance(v, (int, float)) and v > 0:
+                if (
+                    isinstance(k, str)
+                    and k
+                    and isinstance(v, (int, float))
+                    and not isinstance(v, bool)
+                    and math.isfinite(v)
+                    and v > 0
+                ):
                     out[k] = float(v)
         return out
 
     def load(self) -> dict[str, float]:
         return self._filter_ts(self._read().get("last_seen"))
-
-    def load_first_seen(self) -> dict[str, float]:
-        return self._filter_ts(self._read().get("first_seen"))
 
     def load_sides(self) -> tuple[dict[str, float], dict[str, float]]:
         """双向打点表 (user_seen, ai_seen)（v3.8.0）；v1/v2/缺键返回两空表。"""
@@ -93,7 +93,6 @@ class TimeStateStore:
     def save(
         self,
         last_seen: dict[str, float],
-        first_seen: dict[str, float] | None = None,
         user_seen: dict[str, float] | None = None,
         ai_seen: dict[str, float] | None = None,
     ) -> None:
@@ -103,7 +102,6 @@ class TimeStateStore:
                 {
                     "version": _TIME_STATE_VERSION,
                     "last_seen": last_seen,
-                    "first_seen": dict(first_seen or {}),
                     "user_seen": dict(user_seen or {}),
                     "ai_seen": dict(ai_seen or {}),
                 },
@@ -126,9 +124,9 @@ class TimeStateStore:
 
 
 class PersonaStateStore:
-    """persona_state.json —— v3.5.1 情绪惯性状态。
+    """persona_state.json —— 单轴情绪温度状态（兼容迁移旧 emotion/intensity）。
 
-    {"version": 1, "emotions": {umo: {"emotion": str, "intensity": float}}}
+    {"version": 1, "emotions": {umo: {"mood": float, "ts": float}}}
     损坏/缺失按空表处理（调用方以 neutral 兜底），单条非法直接丢弃。
     """
 
@@ -136,6 +134,8 @@ class PersonaStateStore:
         self._path = Path(path)
 
     def load(self) -> dict[str, dict]:
+        from .emotion import normalize_state
+
         try:
             raw = json.loads(self._path.read_text(encoding="utf-8"))
         except Exception:
@@ -147,15 +147,23 @@ class PersonaStateStore:
         for umo, st in emos.items():
             if not (isinstance(umo, str) and umo and isinstance(st, dict)):
                 continue
-            emo = st.get("emotion")
-            val = st.get("intensity")
-            if emo in ("neutral", "sulky", "appy") and isinstance(val, (int, float)):
-                entry = {"emotion": emo, "intensity": float(val)}
-                # ts 透传：重启后 prune 依赖它判断陈旧，丢了会把全表当陈旧清除
-                ts = st.get("ts")
-                if isinstance(ts, (int, float)) and ts > 0:
-                    entry["ts"] = float(ts)
-                out[umo] = entry
+            raw_mood = st.get("mood")
+            raw_int = st.get("intensity")
+            has_new = (
+                "mood" in st
+                and isinstance(raw_mood, (int, float))
+                and not isinstance(raw_mood, bool)
+                and math.isfinite(raw_mood)
+            )
+            has_old = (
+                st.get("emotion") in ("neutral", "sulky", "appy")
+                and isinstance(raw_int, (int, float))
+                and not isinstance(raw_int, bool)
+                and math.isfinite(raw_int)
+            )
+            if not (has_new or has_old):
+                continue
+            out[umo] = normalize_state(st)
         return out
 
     def save(self, emotions: dict[str, dict]) -> None:
@@ -176,7 +184,12 @@ class PersonaStateStore:
         out = {}
         for k, st in emotions.items():
             ts = st.get("ts") if isinstance(st, dict) else None
-            if isinstance(ts, (int, float)) and ts >= cutoff:
+            if (
+                isinstance(ts, (int, float))
+                and not isinstance(ts, bool)
+                and math.isfinite(ts)
+                and ts >= cutoff
+            ):
                 out[k] = st
         return out
 

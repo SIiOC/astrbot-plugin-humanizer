@@ -51,7 +51,6 @@ def test_from_mappings_extracts_each_timestamp_independently():
         now=now,
         previous_seen={"chat-1": 100.0},
         last_seen={"chat-1": 200.0},
-        first_seen={"chat-1": 50.0},
         user_last_ts={"chat-1": 180.0},
         ai_last_ts={"chat-1": 200.0},
         life_state=life,
@@ -62,7 +61,6 @@ def test_from_mappings_extracts_each_timestamp_independently():
     assert snapshot.now_ts == pytest.approx(now.timestamp())
     assert snapshot.previous_seen == 100.0
     assert snapshot.last_seen == 200.0
-    assert snapshot.first_seen == 50.0
     assert snapshot.user_last_ts == 180.0
     assert snapshot.ai_last_ts == 200.0
     assert dict(snapshot.life_state) == {"doing": "reading"}
@@ -79,7 +77,6 @@ def test_from_mapping_extracts_record_aliases_and_does_not_merge_missing_values(
             "now_ts": 123.5,
             "prev_seen": 100.0,
             "last_seen": 120.0,
-            "first_seen": 80.0,
             "last_user_ts": 110.0,
             "last_ai_ts": 115.0,
             "life": {"slot": "afternoon"},
@@ -90,7 +87,6 @@ def test_from_mapping_extracts_record_aliases_and_does_not_merge_missing_values(
     assert snapshot.now_ts == 123.5
     assert snapshot.previous_seen == 100.0
     assert snapshot.last_seen == 120.0
-    assert snapshot.first_seen == 80.0
     assert snapshot.user_last_ts == 110.0
     assert snapshot.ai_last_ts == 115.0
     assert dict(snapshot.life_state) == {"slot": "afternoon"}
@@ -100,13 +96,11 @@ def test_from_mapping_extracts_record_aliases_and_does_not_merge_missing_values(
         "missing",
         previous_seen={"known": 1.0},
         last_seen={"known": 2.0},
-        first_seen={"known": 3.0},
         user_last_ts={"known": 4.0},
         ai_last_ts={"known": 5.0},
     )
     assert missing.previous_seen is None
     assert missing.last_seen is None
-    assert missing.first_seen is None
     assert missing.user_last_ts is None
     assert missing.ai_last_ts is None
     assert missing.gap_reference is None

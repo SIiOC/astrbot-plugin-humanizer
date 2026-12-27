@@ -195,8 +195,9 @@ class DebounceEngine:
         session["pending_wait"] = duration
         session["last_wait"] = duration
         session["timer_started_at"] = self._now()
-        # v4.3.9（R8-E F4）：重新计时即离开输入状态，暂停快照随之作废。
-        # 不清理会让下一轮 pause/resume 用到上一轮的陈旧剩余值。
+        # v4.3.9（R8-E F4）+ v4.3.13（P2）：重新计时即离开输入状态，
+        # 同步复位 is_typing 与暂停快照，避免后续误按旧暂停状态处理。
+        session["is_typing"] = False
         session.pop("paused_remaining", None)
         session["timer_task"] = asyncio.create_task(
             self._timer_coroutine(session, duration)
@@ -233,8 +234,14 @@ class DebounceEngine:
         text: str = "",
         image_urls: Optional[List[str]] = None,
         message_id=None,
+        extras: Optional[List] = None,
+        raw_extras: Optional[List[dict]] = None,
+        arrived_ts: Optional[float] = None,
     ) -> SubmitResult:
         image_urls = list(image_urls or [])
+        extras = list(extras or [])
+        raw_extras = list(raw_extras or [])
+        msg_ts = float(arrived_ts) if isinstance(arrived_ts, (int, float)) and arrived_ts > 0 else time.time()
         existing = self.sessions.get(uid)
         # 自愈守卫（2026-09-03 全量审查）：结算事件已置位且等待协程已不在
         # （被取消等异常残留）时，继续追加只会让该会话永久吞掉后续消息——
@@ -255,11 +262,22 @@ class DebounceEngine:
 
         if existing is not None:
             existing["items"].append(
-                {"message_id": message_id, "text": text, "images": list(image_urls)}
+                {
+                    "message_id": message_id,
+                    "text": text,
+                    "images": list(image_urls),
+                    "extras": list(extras),
+                    "raw_extras": list(raw_extras),
+                    "ts": msg_ts,
+                }
             )
+            existing["total_submitted"] = existing.get("total_submitted", 1) + 1
+            existing["last_message_ts"] = msg_ts
             if text:
                 existing["buffer"].append(text)
             existing["images"].extend(image_urls)
+            existing.setdefault("extras", []).extend(extras)
+            existing.setdefault("raw_extras", []).extend(raw_extras)
 
             next_wait, flush_now, reason = self.calculate_wait(text, existing)
             if flush_now:
@@ -272,9 +290,20 @@ class DebounceEngine:
             "uid": uid,
             "buffer": [text] if text else [],
             "images": list(image_urls),
+            "extras": list(extras),
+            "raw_extras": list(raw_extras),
             "items": [
-                {"message_id": message_id, "text": text, "images": list(image_urls)}
+                {
+                    "message_id": message_id,
+                    "text": text,
+                    "images": list(image_urls),
+                    "extras": list(extras),
+                    "raw_extras": list(raw_extras),
+                    "ts": msg_ts,
+                }
             ],
+            "total_submitted": 1,
+            "last_message_ts": msg_ts,
             "flush_event": asyncio.Event(),
             "timer_task": None,
             "waiter_task": None,
@@ -300,18 +329,42 @@ class DebounceEngine:
         if session is not None:
             session["waiter_task"] = asyncio.current_task()
 
-    def absorb_activity(self, uid: str, message_id=None) -> bool:
+    def absorb_activity(
+        self,
+        uid: str,
+        message_id=None,
+        extras: Optional[List] = None,
+        raw_extras: Optional[List[dict]] = None,
+        arrived_ts: Optional[float] = None,
+    ) -> bool:
         """吸收无文本内容的活动消息（表情/语音等未识别组件）。
 
-        有活跃会话时：登记空 item 并把计时器重置为固定防抖时长（不动短句连击计数），
-        防止这类消息绕过防抖独立触发 LLM；无会话时返回 False，由调用方放行。
+        有活跃会话时：登记 item（含非文本/图片组件以便合并保留）并把计时器重置为
+        固定防抖时长（不动短句连击计数），防止这类消息绕过防抖独立触发 LLM；
+        无会话时返回 False，由调用方放行。
         v4.0.1：输入保护期间不重置防抖计时——否则表情/语音会把「正在输入」
         挂起的等待打断，按 debounce_time 提前结算。保护计时器自身照常运行。
         """
         session = self.sessions.get(uid)
         if session is None:
             return False
-        session["items"].append({"message_id": message_id, "text": "", "images": []})
+        msg_ts = float(arrived_ts) if isinstance(arrived_ts, (int, float)) and arrived_ts > 0 else time.time()
+        extras = list(extras or [])
+        raw_extras = list(raw_extras or [])
+        session["items"].append(
+            {
+                "message_id": message_id,
+                "text": "",
+                "images": [],
+                "extras": extras,
+                "raw_extras": raw_extras,
+                "ts": msg_ts,
+            }
+        )
+        session["total_submitted"] = session.get("total_submitted", 1) + 1
+        session["last_message_ts"] = msg_ts
+        session.setdefault("extras", []).extend(extras)
+        session.setdefault("raw_extras", []).extend(raw_extras)
         if not session.get("is_typing"):
             self._arm_timer(session, self.debounce_time)
         return True
@@ -319,7 +372,7 @@ class DebounceEngine:
     # ---------------- 撤回过滤 ----------------
 
     def remove_message(self, uid: str, message_id) -> Tuple[int, bool]:
-        """从待合并队列移除指定消息并重建 buffer/images。
+        """从待合并队列移除指定消息并重建 buffer/images/extras。
 
         返回 (移除条数, 移除后队列是否为空)。是否触发结算由调用方决定。
         """
@@ -341,6 +394,15 @@ class DebounceEngine:
         session["images"] = [
             url for item in session["items"] for url in item.get("images", [])
         ]
+        session["extras"] = [
+            comp for item in session["items"] for comp in item.get("extras", [])
+        ]
+        session["raw_extras"] = [
+            seg for item in session["items"] for seg in item.get("raw_extras", [])
+        ]
+        session["last_message_ts"] = (
+            session["items"][-1].get("ts") if session["items"] else None
+        )
         return removed, len(session["items"]) == 0
 
     # ---------------- 输入状态 ----------------

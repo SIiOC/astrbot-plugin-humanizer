@@ -68,18 +68,19 @@ def _provider_declares_model(provider, model: str) -> bool:
 def parse_configured_target(context, configured: str) -> tuple[str | None, str | None]:
     """解析辅助 LLM 的配置覆盖，返回 ``(provider_id, model)``。
 
-    配置值兼容三种形态：空值表示不覆盖、裸模型名表示只覆盖模型，
-    ``provider_id/model`` 表示覆盖提供商并尽量读取该实例的默认模型。
-    未找到完整 provider 实例时保留旧行为：仅取斜杠后的模型名，交给
-    调用方的默认 provider 继续执行。此函数只负责解析覆盖，不负责检查
-    模型是否可用；深度改写的故障切换仍由 ``resolve_rewrite_target`` 负责。
+    配置值兼容三种形态：空值表示不覆盖、已注册的提供商 ID（含不带 ``/`` 的自定义 ID
+    以及 ``provider_id/model`` 复合 ID）表示覆盖提供商并尽量读取该实例的默认模型、
+    其余裸模型名表示只覆盖模型。未找到完整 provider 实例时保留旧行为：有斜杠则取
+    斜杠后的模型名，无斜杠则按裸模型名交给调用方的默认 provider 继续执行。
+    此函数只负责解析覆盖，不负责检查模型是否可用；深度改写的故障切换仍由
+    ``resolve_rewrite_target`` 负责。
     """
     value = str(configured or "").strip()
     if not value:
         return None, None
-    if "/" not in value:
-        return None, value
 
+    # v4.3.13（B-2）：优先按完整值查 provider_id（兼容不含 "/" 的自定义 provider ID），
+    # 查不到再按裸模型名或 "/" 后缀回落。
     try:
         provider = context.get_provider_by_id(value)
     except Exception:
@@ -90,6 +91,9 @@ def parse_configured_target(context, configured: str) -> tuple[str | None, str |
         except Exception:
             model = None
         return value, model
+
+    if "/" not in value:
+        return None, value
 
     model = value.partition("/")[2] or value
     return None, model

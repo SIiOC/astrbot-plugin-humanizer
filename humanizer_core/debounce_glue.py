@@ -119,6 +119,32 @@ def _extract_image_urls_from_raw_message(message_obj) -> List[str]:
     return _dedupe_keep_order(image_urls)
 
 
+def extract_extra_components(message_obj) -> List:
+    """提取除 Plain/Text 与 Image 之外的原始消息组件（Reply/Record/File/Video/Face 等）。"""
+    extras: List = []
+    try:
+        if hasattr(message_obj, "message") and message_obj.message:
+            for component in message_obj.message:
+                if _component_kind(component) == "other":
+                    extras.append(component)
+    except Exception as exc:
+        logger.debug(f"[Humanizer·防抖] 提取扩展消息组件失败: {exc}")
+    return extras
+
+
+def extract_extra_raw_segments(message_obj) -> List[dict]:
+    """提取 raw_message 中除 text/image 外的原始消息段（如 reply/face/record/file/video）。"""
+    raw = getattr(message_obj, "raw_message", None)
+    raw_chain = _raw_get(raw, "message", [])
+    if not isinstance(raw_chain, list):
+        return []
+    extras: List[dict] = []
+    for segment in raw_chain:
+        if isinstance(segment, dict) and segment.get("type") not in ("text", "image"):
+            extras.append(segment)
+    return extras
+
+
 def _dedupe_keep_order(values: List[str]) -> List[str]:
     deduped: List[str] = []
     seen = set()
@@ -165,7 +191,7 @@ def is_typing_active(event: AstrMessageEvent) -> bool:
 
 
 def is_recall_event(event: AstrMessageEvent) -> bool:
-    """检测撤回通知（friend_recall / group_recall）。"""
+    """检测私聊撤回通知（仅 friend_recall；不拦截群撤回 group_recall）。"""
     if not _is_aiocqhttp_message_event(event):
         return False
     try:
@@ -174,7 +200,7 @@ def is_recall_event(event: AstrMessageEvent) -> bool:
             return False
         return (
             raw.get("post_type") == "notice"
-            and raw.get("notice_type") in ("friend_recall", "group_recall")
+            and raw.get("notice_type") == "friend_recall"
         )
     except Exception:
         return False
@@ -246,8 +272,26 @@ def silence_event(event: AstrMessageEvent) -> None:
             pass
 
 
-def _build_raw_message_segments(text: str, image_urls: List[str]) -> List[dict]:
-    segments = []
+def _is_reply_component(component) -> bool:
+    return component is not None and component.__class__.__name__ == "Reply"
+
+
+def _build_raw_message_segments(
+    text: str,
+    image_urls: List[str],
+    extra_raw_segments: Optional[List[dict]] = None,
+) -> List[dict]:
+    reply_segs = [
+        seg
+        for seg in (extra_raw_segments or [])
+        if isinstance(seg, dict) and seg.get("type") == "reply"
+    ]
+    other_segs = [
+        seg
+        for seg in (extra_raw_segments or [])
+        if isinstance(seg, dict) and seg.get("type") != "reply"
+    ]
+    segments = list(reply_segs)
     if text:
         segments.append({"type": "text", "data": {"text": text}})
     for image_ref in image_urls or []:
@@ -256,6 +300,7 @@ def _build_raw_message_segments(text: str, image_urls: List[str]) -> List[dict]:
             if str(image_ref).startswith(("http://", "https://")):
                 data["url"] = image_ref
             segments.append({"type": "image", "data": data})
+    segments.extend(other_segs)
     return segments
 
 
@@ -271,18 +316,25 @@ def _build_raw_message_text(text: str, image_urls: List[str]) -> str:
     return "".join(parts)
 
 
-def _sync_raw_message(event: AstrMessageEvent, text: str, image_urls: List[str]):
+def _sync_raw_message(
+    event: AstrMessageEvent,
+    text: str,
+    image_urls: List[str],
+    extra_raw_segments: Optional[List[dict]] = None,
+):
     message_obj = getattr(event, "message_obj", None)
     raw = getattr(message_obj, "raw_message", None)
     if raw is None:
         return
+    segs = _build_raw_message_segments(text, image_urls, extra_raw_segments)
+    raw_text = _build_raw_message_text(text, image_urls)
     try:
-        raw["message"] = _build_raw_message_segments(text, image_urls)
-        raw["raw_message"] = _build_raw_message_text(text, image_urls)
+        raw["message"] = segs
+        raw["raw_message"] = raw_text
     except Exception:
         try:
-            setattr(raw, "message", _build_raw_message_segments(text, image_urls))
-            setattr(raw, "raw_message", _build_raw_message_text(text, image_urls))
+            setattr(raw, "message", segs)
+            setattr(raw, "raw_message", raw_text)
         except Exception:
             pass
 
@@ -291,8 +343,10 @@ def reconstruct_event(
     event: AstrMessageEvent,
     text: str,
     image_urls: List[str],
+    extra_components: Optional[List] = None,
+    extra_raw_segments: Optional[List[dict]] = None,
 ):
-    """把合并后的文本与图片写回事件，供框架继续传播给 LLM。"""
+    """把合并后的文本、图片与保留的扩展组件（Reply/Record/File/Video/Face 等）写回事件。"""
     if event is None:
         return
     event.message_str = text
@@ -302,7 +356,7 @@ def reconstruct_event(
         except Exception:
             pass
 
-    _sync_raw_message(event, text, image_urls)
+    _sync_raw_message(event, text, image_urls, extra_raw_segments)
 
     if Plain is None or Image is None:
         logger.warning(
@@ -310,13 +364,18 @@ def reconstruct_event(
         )
         return
 
-    chain = []
+    extras = list(extra_components or [])
+    reply_comps = [c for c in extras if _is_reply_component(c)]
+    other_comps = [c for c in extras if not _is_reply_component(c)]
+
+    chain = list(reply_comps)
     if text:
         chain.append(Plain(text=text))
     for image_ref in image_urls or []:
         component = _build_image_component(image_ref)
         if component is not None:
             chain.append(component)
+    chain.extend(other_comps)
 
     try:
         event.message_obj.message = chain

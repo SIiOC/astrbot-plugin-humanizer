@@ -41,11 +41,6 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import web_api  # noqa: E402
-from humanizer_core.growth_engine import DEFAULTS, scope_id_for  # noqa: E402
-from services.growth_adapter import GrowthAdapter  # noqa: E402
-
-SCOPE = 'a' * 64
-OTHER_SCOPE = 'b' * 64
 
 
 # ----------------------------------------------------------------------
@@ -112,8 +107,8 @@ class TestRouteReconciliation(unittest.TestCase):
         self.frontend = _frontend_routes()
 
     def test_backend_route_count_is_pinned(self):
-        # 加/删路由必须同时改对账表与前端；数量是最后一道提醒。
-        self.assertEqual(len(web_api.ROUTE_SPECS), 23)
+        # 成长档案三条路由已移除，总计 20 条路由。
+        self.assertEqual(len(web_api.ROUTE_SPECS), 20)
 
     def test_no_frontend_call_targets_a_missing_route(self):
         missing = sorted(set(self.frontend) - self.specs)
@@ -130,10 +125,9 @@ class TestRouteReconciliation(unittest.TestCase):
         )
 
     def test_frontend_route_count_matches_documented_reconciliation(self):
-        # R7-E 对账表记的是「前端 21 条 / 后端 23 条」；若前端新增调用而本行
-        # 未更新，说明对账表已过期。
-        self.assertEqual(len(self.frontend), 21)
-        self.assertEqual(len(self.specs & set(self.frontend)), 21)
+        # 成长档案 3 条路由移除后：前端 18 条 / 后端 20 条（2 条兼容入口）。
+        self.assertEqual(len(self.frontend), 18)
+        self.assertEqual(len(self.specs & set(self.frontend)), 18)
 
     def test_every_route_method_exists_on_the_class(self):
         api = web_api.HumanizerWebAPI(SimpleNamespace())
@@ -260,176 +254,6 @@ class TestCommandPermissions(unittest.TestCase):
             15,
             'PermissionType.ADMIN 出现次数与命令数不一致（可能有装饰器挂错函数）',
         )
-
-
-# ----------------------------------------------------------------------
-# F3 / F5：成长 scope 契约
-# ----------------------------------------------------------------------
-class _GrowthPlugin:
-    """最小插件替身：记录 facade 调用、可注入异常。"""
-
-    def __init__(self):
-        self.calls: list[tuple] = []
-        self.state = {'scopes': []}
-        self.diary = {'days': []}
-        self.events: list[dict] = []
-        self.raise_on: dict[str, BaseException] = {}
-
-    def web_growth_state(self, scope):
-        self.calls.append(('state', scope))
-        if 'state' in self.raise_on:
-            raise self.raise_on['state']
-        return self.state
-
-    def web_growth_events(self, scope, limit):
-        self.calls.append(('events', scope, limit))
-        if 'events' in self.raise_on:
-            raise self.raise_on['events']
-        return self.events
-
-    def web_growth_diary(self, scope, days, tz):
-        self.calls.append(('diary', scope, days, tz))
-        if 'diary' in self.raise_on:
-            raise self.raise_on['diary']
-        return self.diary
-
-
-class TestGrowthScopeContract(unittest.IsolatedAsyncioTestCase):
-    async def asyncSetUp(self):
-        self.plugin = _GrowthPlugin()
-        self.api = web_api.HumanizerWebAPI(self.plugin)
-
-    async def _call(self, method, query=None):
-        with _web(query=query):
-            return await getattr(self.api, method)()
-
-    async def test_state_without_scope_is_explicit_overview_view(self):
-        response = await self._call('get_growth_state')
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.data['view'], 'overview')
-        self.assertEqual(response.data['scope_id'], '')
-        # 概览必须把空 scope 交给 facade（由 GrowthService 决定聚合口径），
-        # 不能偷偷挑第一个会话。
-        self.assertEqual(self.plugin.calls, [('state', '')])
-
-    async def test_state_with_scope_is_explicit_scope_view(self):
-        response = await self._call('get_growth_state', {'scope': SCOPE})
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.data['view'], 'scope')
-        self.assertEqual(response.data['scope_id'], SCOPE)
-        self.assertEqual(self.plugin.calls, [('state', SCOPE)])
-
-    async def test_all_three_routes_share_the_invalid_scope_message(self):
-        bad_values = ('../x', 'a' * 63, 'a' * 65, 'A' * 64, '%2e%2e', 'zz')
-        for method in ('get_growth_state', 'get_growth_events', 'get_growth_diary'):
-            for bad in bad_values:
-                response = await self._call(method, {'scope': bad})
-                self.assertEqual(response.status_code, 400, (method, bad))
-                self.assertEqual(response.data['error'], '成长档案标识无效', (method, bad))
-        self.assertEqual(self.plugin.calls, [], '非法 scope 不得触达 facade')
-
-    async def test_non_string_scope_is_rejected_everywhere(self):
-        for method in ('get_growth_state', 'get_growth_events', 'get_growth_diary'):
-            for bad in (['a'], 64, {'scope': SCOPE}, True):
-                response = await self._call(method, {'scope': bad})
-                self.assertEqual(response.status_code, 400, (method, bad))
-        self.assertEqual(self.plugin.calls, [])
-
-    async def test_events_and_diary_require_explicit_scope(self):
-        for method in ('get_growth_events', 'get_growth_diary'):
-            for query in ({}, {'scope': ''}, {'scope': '   '}, {'scope': None}):
-                response = await self._call(method, query)
-                self.assertEqual(response.status_code, 400, (method, query))
-                self.assertEqual(response.data['error'], '需要有效的成长档案标识')
-        self.assertEqual(self.plugin.calls, [])
-
-    async def test_state_scope_is_stripped_before_facade(self):
-        response = await self._call('get_growth_state', {'scope': f'  {SCOPE}  '})
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(self.plugin.calls, [('state', SCOPE)])
-
-
-class TestGrowthParamBounds(unittest.IsolatedAsyncioTestCase):
-    async def asyncSetUp(self):
-        self.plugin = _GrowthPlugin()
-        self.api = web_api.HumanizerWebAPI(self.plugin)
-
-    async def _call(self, method, query=None):
-        with _web(query=query):
-            return await getattr(self.api, method)()
-
-    async def test_limit_bounds(self):
-        for limit in ('0', '101', '-1', 'NaN', '10000', 5, True):
-            response = await self._call(
-                'get_growth_events', {'scope': SCOPE, 'limit': limit}
-            )
-            self.assertEqual(response.status_code, 400, limit)
-        for limit in ('1', '100'):
-            response = await self._call(
-                'get_growth_events', {'scope': SCOPE, 'limit': limit}
-            )
-            self.assertEqual(response.status_code, 200, limit)
-
-    async def test_limit_parsing_no_longer_depends_on_string_length(self):
-        # 旧实现用 len(raw) > 3 过滤，'0100'（长度 4、数值合法）被误拒。
-        response = await self._call(
-            'get_growth_events', {'scope': SCOPE, 'limit': '0100'}
-        )
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(self.plugin.calls[-1], ('events', SCOPE, 100))
-
-    async def test_days_and_tz_bounds(self):
-        for days in ('0', '31', 'abc', 7):
-            response = await self._call(
-                'get_growth_diary', {'scope': SCOPE, 'days': days}
-            )
-            self.assertEqual(response.status_code, 400, days)
-        for tz in ('841', '-841', 'x', 480):
-            response = await self._call(
-                'get_growth_diary', {'scope': SCOPE, 'tz_offset_minutes': tz}
-            )
-            self.assertEqual(response.status_code, 400, tz)
-
-    async def test_diary_passes_validated_params(self):
-        response = await self._call(
-            'get_growth_diary',
-            {'scope': SCOPE, 'days': '7', 'tz_offset_minutes': '-480'},
-        )
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(self.plugin.calls, [('diary', SCOPE, 7, -480)])
-        self.assertEqual(response.data['scope_id'], SCOPE)
-
-
-class TestGrowthErrorLayering(unittest.IsolatedAsyncioTestCase):
-    """服务层 ValueError → 400，其余 → 503（且不泄漏异常详情）。"""
-
-    async def asyncSetUp(self):
-        self.plugin = _GrowthPlugin()
-        self.api = web_api.HumanizerWebAPI(self.plugin)
-
-    async def _call(self, method, query=None):
-        with _web(query=query):
-            return await getattr(self.api, method)()
-
-    async def test_value_error_maps_to_400(self):
-        self.plugin.raise_on['events'] = ValueError('invalid_limit')
-        response = await self._call('get_growth_events', {'scope': SCOPE})
-        self.assertEqual(response.status_code, 400)
-        self.assertNotIn('invalid_limit', json.dumps(response.data, ensure_ascii=False))
-
-    async def test_non_value_error_maps_to_503_without_detail_leak(self):
-        self.plugin.raise_on['diary'] = OSError('C:/private/path/account-123')
-        response = await self._call('get_growth_diary', {'scope': SCOPE})
-        self.assertEqual(response.status_code, 503)
-        body = json.dumps(response.data, ensure_ascii=False)
-        self.assertNotIn('private', body)
-        self.assertNotIn('account-123', body)
-
-    async def test_state_storage_error_maps_to_503(self):
-        self.plugin.raise_on['state'] = OSError('private path')
-        response = await self._call('get_growth_state')
-        self.assertEqual(response.status_code, 503)
-        self.assertNotIn('private', json.dumps(response.data, ensure_ascii=False))
 
 
 # ----------------------------------------------------------------------
@@ -597,102 +421,6 @@ class TestFileSchemaValue(unittest.TestCase):
         self.assertIsNotNone(web_api._validate_config_value(self.item, 123))
         self.assertIsNotNone(web_api._validate_config_value(self.item, {'a': 1}))
         self.assertIsNotNone(web_api._validate_config_value(self.item, None))
-
-
-# ----------------------------------------------------------------------
-# O3：成长适配器失败可观测
-# ----------------------------------------------------------------------
-class _Event:
-    def __init__(self, umo='aiocqhttp:FriendMessage:example'):
-        self.unified_msg_origin = umo
-        self.message_str = 'private body'
-        self.trace = SimpleNamespace(span_id='turn-one')
-        self.extra: dict = {}
-
-    def get_platform_name(self):
-        return 'aiocqhttp'
-
-    def get_extra(self, key):
-        return self.extra.get(key)
-
-    def set_extra(self, key, value):
-        self.extra[key] = value
-
-
-class TestGrowthAdapterObservability(unittest.IsolatedAsyncioTestCase):
-    async def asyncSetUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        self.logs: list[str] = []
-        patcher = mock.patch(
-            'services.growth_adapter._log_warning', self.logs.append
-        )
-        patcher.start()
-        self.addCleanup(patcher.stop)
-        self.cfg = {**DEFAULTS, 'enabled': True, 'tick_minutes': 1}
-        self.resolve_error: BaseException | None = None
-
-        async def resolve(**_kwargs):
-            if self.resolve_error is not None:
-                raise self.resolve_error
-            return ('role-a', {'prompt': 'p'}, None, False)
-
-        self.context = SimpleNamespace(
-            persona_manager=SimpleNamespace(resolve_selected_persona=resolve),
-            get_config=lambda **_kw: {},
-        )
-        self.adapter = GrowthAdapter(
-            Path(self.temp.name), lambda: self.cfg, self.context
-        )
-
-    async def asyncTearDown(self):
-        self.adapter.close()
-
-    async def test_prepare_failure_is_counted_and_throttled(self):
-        self.resolve_error = RuntimeError('no persona')
-        for _ in range(3):
-            self.assertEqual(
-                await self.adapter.prepare(
-                    _Event(), SimpleNamespace(conversation=SimpleNamespace(persona_id='r'))
-                ),
-                ('', ''),
-            )
-        self.assertEqual(self.adapter.failures(), {'prepare': 3})
-        # 窗口内只记一行（首次），避免逐条消息刷屏。
-        self.assertEqual(len(self.logs), 1)
-        self.assertIn('prepare', self.logs[0])
-
-    async def test_config_failure_is_counted_not_raised(self):
-        def broken_config():
-            raise RuntimeError('config store unreadable')
-
-        adapter = GrowthAdapter(None, broken_config, self.context)
-        self.addCleanup(adapter.close)
-        self.assertGreaterEqual(adapter.failures().get('config', 0), 1)
-        # 配置读失败必须退回安全默认（成长默认关闭），而不是让插件起不来。
-        self.assertFalse(adapter.service.config['enabled'])
-
-    async def test_tick_failure_is_counted_and_does_not_raise(self):
-        def broken_tick(_now):
-            raise OSError('disk')
-
-        with mock.patch.object(self.adapter.service, 'tick', broken_tick):
-            self.adapter.tick(10_000.0)  # 距上次 tick 远超 1 分钟
-        self.assertEqual(self.adapter.failures().get('tick'), 1)
-
-    async def test_snapshot_exposes_adapter_failures(self):
-        self.resolve_error = RuntimeError('boom')
-        await self.adapter.prepare(
-            _Event(), SimpleNamespace(conversation=SimpleNamespace(persona_id='r'))
-        )
-        state = self.adapter.snapshot()
-        self.assertEqual(state['adapter_failures'], {'prepare': 1})
-        self.assertEqual(state['adapter_last_failure'], 'prepare:RuntimeError')
-
-    async def test_healthy_snapshot_has_no_failure_fields(self):
-        state = self.adapter.snapshot()
-        self.assertNotIn('adapter_failures', state)
-        self.assertEqual(self.adapter.failures(), {})
 
 
 if __name__ == '__main__':

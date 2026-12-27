@@ -19,29 +19,6 @@ import unittest
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
-class TestGrowthDiaryDelegate(unittest.TestCase):
-    """P1-1：GrowthAdapter 必须有 diary 委托（此前 attr 缺失 → 路由恒 503）。"""
-
-    def test_adapter_exposes_diary(self):
-        from services.growth_adapter import GrowthAdapter
-
-        self.assertTrue(
-            hasattr(GrowthAdapter, "diary"),
-            "GrowthAdapter 缺 diary 委托会让 web_growth_diary 抛 AttributeError",
-        )
-
-    def test_disabled_diary_returns_mapping(self):
-        from services.growth_adapter import GrowthAdapter
-
-        with tempfile.TemporaryDirectory() as tmp:
-            adapter = GrowthAdapter(tmp, lambda: {"enabled": False}, context=None)
-            try:
-                diary = adapter.diary("", 7, 0)
-                self.assertIsInstance(diary, dict)
-            finally:
-                adapter.close()
-
-
 class TestEmotionStateGetter(unittest.TestCase):
     """P1-2：bool 档位键走 _emo_flag，其余键走裸 _emo。"""
 

@@ -9,14 +9,13 @@ const ProactiveView = () => import('@/views/ProactiveView.vue')
 const RecordsView = () => import('@/views/RecordsView.vue')
 const RulesView = () => import('@/views/RulesView.vue')
 const StatsView = () => import('@/views/StatsView.vue')
-const GrowthView = () => import('@/views/GrowthView.vue')
 
 export const routes: RouteRecordRaw[] = [
   {
     path: '/',
     name: 'overview',
     component: OverviewView,
-    meta: { title: '总览', icon: 'lucide:layout-dashboard', tone: 'pink', group: '像个人' },
+    meta: { title: '总览', icon: 'lucide:layout-dashboard', tone: 'pink', group: '核心' },
   },
   {
     path: '/config',
@@ -24,9 +23,9 @@ export const routes: RouteRecordRaw[] = [
     component: ConfigView,
     meta: {
       title: '配置',
-      subtitle: '表达基调、细分配置与成长档案的开关和参数',
+      subtitle: '表达基调、时间感知、情绪温度与主动策略的开关和参数',
       icon: 'lucide:settings',
-      group: '调校排障',
+      group: '系统',
       tone: 'blue',
     },
   },
@@ -38,7 +37,7 @@ export const routes: RouteRecordRaw[] = [
       title: '语料与风格',
       subtitle: '积累语料、提炼说话风格、切换档案与记录纠错',
       icon: 'lucide:sparkles',
-      group: '像个人',
+      group: '核心',
       tone: 'violet',
     },
   },
@@ -50,7 +49,7 @@ export const routes: RouteRecordRaw[] = [
       title: '主动聊天',
       subtitle: '各会话的主动消息触发状态与策略',
       icon: 'lucide:message-circle',
-      group: '主动找人',
+      group: '主动',
       tone: 'cyan',
     },
   },
@@ -62,7 +61,7 @@ export const routes: RouteRecordRaw[] = [
       title: '记录回看',
       subtitle: '查看会话消息记录与当时的思考过程',
       icon: 'lucide:history',
-      group: '别被识破',
+      group: '规则',
       tone: 'indigo',
     },
   },
@@ -74,7 +73,7 @@ export const routes: RouteRecordRaw[] = [
       title: '真人感规则',
       subtitle: '自定义表达规则库：注入型约束生成、质检型事后检测，逐条开关',
       icon: 'lucide:scroll-text',
-      group: '别被识破',
+      group: '规则',
       tone: 'green',
     },
   },
@@ -86,20 +85,8 @@ export const routes: RouteRecordRaw[] = [
       title: '统计',
       subtitle: '规则清理、主动发送、质检与打字延迟等累计次数',
       icon: 'lucide:bar-chart-3',
-      group: '调校排障',
+      group: '系统',
       tone: 'amber',
-    },
-  },
-  {
-    path: '/growth',
-    name: 'growth',
-    component: GrowthView,
-    meta: {
-      title: '成长档案',
-      subtitle: '按会话查看只读成长状态与元数据事件',
-      icon: 'lucide:clipboard-check',
-      group: '像个人',
-      tone: 'green',
     },
   },
 ]

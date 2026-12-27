@@ -72,9 +72,6 @@ ROUTE_SPECS: tuple[tuple[str, str, list[str], str], ...] = (
     ("dashboard", "get_dashboard", ["GET"], "总览仪表盘数据"),
     ("rules", "get_rules", ["GET"], "真人感规则列表"),
     ("rules/save", "post_rules", ["POST"], "规则增删改"),
-    ("growth/state", "get_growth_state", ["GET"], "成长档案概览"),
-    ("growth/events", "get_growth_events", ["GET"], "成长记录元数据"),
-    ("growth/diary", "get_growth_diary", ["GET"], "成长日记（事实版）"),
 )
 
 
@@ -108,7 +105,7 @@ def _validate_config_value(item: dict, value: Any) -> str | None:
     """按 _conf_schema.json 的单键元信息校验一个待写入值（v4.7.0）。
 
     返回 None 表示通过，否则返回中文原因。校验类型/枚举，并对声明了
-    ``min``/``max`` 的数值键做范围校验（v4.9.0 起 growth 组依赖它）。
+    ``min``/``max`` 的数值键做范围校验。
     """
     if value is None:
         return "不允许为空值"
@@ -274,55 +271,6 @@ def _parse_int_query(
     if not minimum <= value <= maximum:
         return None, f"须为 {minimum} 至 {maximum} 的整数"
     return value, ""
-
-
-def _parse_growth_scope(query: Any, *, required: bool) -> tuple[str, str]:
-    """成长档案 scope 参数契约（growth/state、growth/events、growth/diary 共用）。
-
-    返回 ``(scope, 错误文案)``，错误文案非空即 400。三条路由**必须**用同一套
-    规则，否则「同一个 scope 值在一条路由合法、在另一条非法」：
-
-    - ``required=False``（growth/state）：空 scope 合法，语义是**跨会话概览**；
-      响应里用 ``view`` 字段显式区分 ``overview`` / ``scope``，调用方不必再靠
-      「参数有没有出现」猜语义。
-    - ``required=True``（growth/events、growth/diary）：这批数据只能属于某个
-      具体会话，空 scope 不得返回「看起来正常的空结果」。
-
-    非空值必须是 64 位小写十六进制（sha256），原文（umo / 账号）永不入库。
-    """
-    from humanizer_core.growth_engine import is_scope_id
-
-    try:
-        raw = query.get("scope", "") or ""
-    except Exception:  # noqa: BLE001 —— 宿主 query 对象异常按缺省处理
-        raw = ""
-    if not isinstance(raw, str):
-        return "", "成长档案标识无效"
-    scope = raw.strip()
-    if not scope:
-        if required:
-            return "", "需要有效的成长档案标识"
-        return "", ""
-    if not is_scope_id(scope):
-        return "", "成长档案标识无效"
-    return scope, ""
-
-
-def _growth_service_error(context: str, exc: Exception) -> Any:
-    """成长路由异常 → 状态码分层（R8-F）。
-
-    服务层 ``ValueError`` 表示**入参不合法**（例如 ``events()`` 的 limit 越界），
-    此前被 ``except Exception`` 一并报成 503「服务不可用」，误导排障方向；现在
-    400 与 503 分开。异常详情仍只进服务端日志，不进响应体。
-    """
-    from astrbot.api.web import json_response
-
-    if isinstance(exc, ValueError):
-        _log_warn(f"{context}: {exc}")
-        return json_response(
-            {"ok": False, "error": f"{context}：参数不合法"}, status_code=400
-        )
-    return _server_error(context, exc, status_code=503)
 
 
 class HumanizerWebAPI:
@@ -907,94 +855,6 @@ class HumanizerWebAPI:
         )
 
     # ------------------------------------------------------------------
-    # 成长档案（只读元数据）
-    # ------------------------------------------------------------------
-    async def get_growth_state(self) -> Any:
-        """成长档案概览 / 单会话状态（R8-F：两语义用 ``view`` 显式区分）。
-
-        - 不带 scope → ``view="overview"``：跨会话概览（scope 列表 + 聚合计数）
-        - 带 scope   → ``view="scope"``  ：单个会话的派生状态
-
-        两条 growth 兄弟路由（events / diary）都强制 scope 必填，这里允许缺省
-        是**有意**的：概览页需要一次拿到全部会话列表。契约写在响应里，调用方
-        不必再靠「参数有没有出现」猜当前是哪一种视图。
-        """
-        from astrbot.api.web import json_response, request
-
-        scope, scope_error = _parse_growth_scope(request.query, required=False)
-        if scope_error:
-            return json_response({"ok": False, "error": scope_error}, status_code=400)
-        try:
-            import asyncio
-            state = await asyncio.to_thread(self.plugin.web_growth_state, scope)
-        except Exception as exc:  # noqa: BLE001
-            return _growth_service_error("成长档案读取失败", exc)
-        return json_response(
-            {
-                "ok": True,
-                "view": "scope" if scope else "overview",
-                "scope_id": scope,
-                "state": state,
-            }
-        )
-
-    async def get_growth_events(self) -> Any:
-        from astrbot.api.web import json_response, request
-
-        # Events are always scoped to one explicit conversation hash; an
-        # empty scope must not look like a valid empty result.
-        scope, scope_error = _parse_growth_scope(request.query, required=True)
-        if scope_error:
-            return json_response({"ok": False, "error": scope_error}, status_code=400)
-        limit, limit_error = _parse_int_query(
-            request.query.get("limit", "50"), default=50, minimum=1, maximum=100
-        )
-        if limit_error:
-            return json_response(
-                {"ok": False, "error": f"limit {limit_error}"}, status_code=400
-            )
-        try:
-            import asyncio
-            rows = await asyncio.to_thread(self.plugin.web_growth_events, scope, limit)
-        except Exception as exc:  # noqa: BLE001
-            return _growth_service_error("成长记录读取失败", exc)
-        return json_response({"ok": True, "scope_id": scope, "events": rows})
-
-    async def get_growth_diary(self) -> Any:
-        """只读成长日记（事实版）：按天/小时聚合已有元数据，不保存正文。"""
-        from astrbot.api.web import json_response, request
-
-        scope, scope_error = _parse_growth_scope(request.query, required=True)
-        if scope_error:
-            return json_response({"ok": False, "error": scope_error}, status_code=400)
-        days, days_error = _parse_int_query(
-            request.query.get("days", "7"), default=7, minimum=1, maximum=30
-        )
-        if days_error:
-            return json_response(
-                {"ok": False, "error": f"days {days_error}"}, status_code=400
-            )
-        tz_offset, tz_error = _parse_int_query(
-            request.query.get("tz_offset_minutes", "0"),
-            default=0,
-            minimum=-840,
-            maximum=840,
-        )
-        if tz_error:
-            return json_response(
-                {"ok": False, "error": f"tz_offset_minutes {tz_error}"},
-                status_code=400,
-            )
-        try:
-            import asyncio
-            diary = await asyncio.to_thread(
-                self.plugin.web_growth_diary, scope, days, tz_offset
-            )
-        except Exception as exc:  # noqa: BLE001
-            return _growth_service_error("成长日记读取失败", exc)
-        return json_response({"ok": True, "scope_id": scope, "diary": diary})
-
-    # ------------------------------------------------------------------
     # 会话历史（记录回看）
     # ------------------------------------------------------------------
 
@@ -1262,7 +1122,7 @@ def _schema_group_names() -> tuple[str, ...]:
             return names
     except Exception:  # noqa: BLE001
         pass
-    return ("persona", "style", "humanize", "time", "emotion", "proactive", "typing", "growth")
+    return ("persona", "style", "humanize", "time", "emotion", "proactive", "typing")
 
 
 def _load_config_schema() -> dict[str, Any]:

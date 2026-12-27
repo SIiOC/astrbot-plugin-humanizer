@@ -92,15 +92,6 @@ class TestRealizeStyle(unittest.TestCase):
         self.assertFalse(should_short_bubble("好。", fp))
         self.assertFalse(should_short_bubble("这是一段超过三十个字的回复，用来确认不会被短气泡逻辑错误地切分掉。", fp))
 
-    def test_short_bubble_split_keeps_content(self):
-        from humanizer_core.send_pipeline import split_plan
-
-        text = "今天有点累，想先躺一会儿。"
-        bubbles = split_plan(text, enabled=True, threshold=12, max_segments=2, min_part=4)
-        self.assertIsNotNone(bubbles)
-        self.assertGreaterEqual(len(bubbles), 2)
-        self.assertEqual("".join(bubbles), text)
-
     def test_custom_low_targets_untouched(self):
         fp = {"sample_size": 100, "ellipsis_ratio": 0.05, "particle_ratio": 0.05}
         self.assertEqual(realize_style("今天有点累。", fp), "今天有点累。")

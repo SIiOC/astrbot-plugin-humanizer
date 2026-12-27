@@ -182,7 +182,7 @@ class TestSchemaAutofallback(unittest.TestCase):
         self.assertIn("active_style_autofallback", items)
         self.assertTrue(items["active_style_autofallback"]["default"])
         total = sum(len(group.get("items", {})) for group in schema.values())
-        self.assertEqual(total, 141, f"配置键总数应为 141，实际 {total}")
+        self.assertEqual(total, 109, f"配置键总数应为 109，实际 {total}")
 
 
 if __name__ == "__main__":

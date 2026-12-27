@@ -33,10 +33,13 @@ class TestPresetsPure(unittest.TestCase):
         self.assertFalse(preset_value(TIME_MODES, "simple", "include_calendar"))
         self.assertIsNone(preset_value(TIME_MODES, "simple", "gap_threshold_minutes"))
 
-    def test_emotion_simple_disables_extra_mechanisms(self):
-        self.assertFalse(preset_value(EMOTION_MODES, "simple", "emotion_heat_drift_enable"))
+    def test_emotion_simple_disables_cold_war(self):
+        # 旧兼容档位 simple 仍覆盖 emotion_cold_war=False；
+        # 新强度档位 light/balanced/expressive 仅调强度，不劫持用户显式开关。
         self.assertFalse(preset_value(EMOTION_MODES, "simple", "emotion_cold_war"))
-        self.assertEqual(preset_value(EMOTION_MODES, "simple", "emotion_soothe_boost"), 0.0)
+        self.assertIsNone(preset_value(EMOTION_MODES, "light", "emotion_cold_war"))
+        self.assertIsNone(preset_value(EMOTION_MODES, "balanced", "emotion_cold_war"))
+        self.assertIsNone(preset_value(EMOTION_MODES, "expressive", "emotion_cold_war"))
 
     def test_proactive_reserved_and_clingy(self):
         self.assertFalse(preset_value(PROACTIVE_PRESETS, "reserved", "proactive_followup_enable"))

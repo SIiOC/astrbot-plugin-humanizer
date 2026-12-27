@@ -45,27 +45,21 @@ def _find_emotion_func(name):
     raise AssertionError(f"emotion.py 缺函数 {name}")
 
 
-class TestTieredDecayWiring(unittest.TestCase):
-    def test_resolver_before_message_decay(self):
-        """v4.0 Phase 6：时间衰减+逐条衰减顺序下沉纯函数 decay_and_soothe。
+class TestMonotonicDecayWiring(unittest.TestCase):
+    def test_single_half_life_before_turn_decay(self):
+        """单轴情绪推进：单一连续半衰期时间衰减必须在逐轮衰减之前，无分档跳变。"""
+        func = _find_emotion_func("advance_on_user_message")
+        t = _lineno(func, "decay_time")
+        s = _lineno(func, "hit_soothe")
+        self.assertIsNotNone(t, "缺少时间衰减调用")
+        self.assertIsNotNone(s, "缺少安抚词判定")
+        self.assertLess(t, s, "时间衰减必须先于安抚判定")
 
-        顺序契约（v3.7.0 不回归）：分档半衰期解析 → 时间衰减 → 逐条衰减。
-        """
-        func = _find_emotion_func("decay_and_soothe")
-        r = _lineno(func, "resolve_half_life_hours")
-        t = _lineno(func, "decay_time_raw")
-        m = _lineno(func, "decay_raw")
-        self.assertIsNotNone(r, "缺分档半衰期解析")
-        self.assertIsNotNone(t, "时间衰减调用丢失（v3.7.0 契约回归）")
-        self.assertIsNotNone(m)
-        self.assertLess(r, t, "半衰期必须先算后传给 decay_time")
-        self.assertLess(t, m, "时间衰减必须先于逐条衰减")
-
-    def test_tier_keys_configurable(self):
-        """分档参数仍从配置读出（接线在 _track_activity 的 kwargs）。"""
-        src = ast.dump(_find_func(_parse(), "_track_activity"))
-        self.assertIn("emotion_absent_tier_days", src)
-        self.assertIn("emotion_absent_half_life_hours", src)
+    def test_proactive_loop_decouples_cold_war_from_max_unanswered(self):
+        """C-3 解耦：_proactive_loop 在达到 max_unanswered 时必须检查跨天冷落新档。"""
+        src = ast.dump(_find_func(_parse(), "_proactive_loop"))
+        self.assertIn("pending_cold_war_stage", src)
+        self.assertIn("cold_war_stage_sent", src)
 
 
 _PROMPT_MODULE = os.path.join(

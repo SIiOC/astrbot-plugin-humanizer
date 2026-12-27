@@ -16,6 +16,7 @@ export default defineConfig({
     outDir: '../pages/humanizer-console',
     emptyOutDir: true,
     assetsDir: 'assets',
+    manifest: true,
     chunkSizeWarningLimit: 2000,
   },
 })

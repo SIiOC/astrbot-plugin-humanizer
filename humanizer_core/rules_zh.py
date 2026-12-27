@@ -49,7 +49,11 @@ def remove_emoji(text: str) -> str:
 _COURTESY_PATTERNS = [
     # 开头谄媚
     re.compile(r"^好问题！?\s*", re.M),
-    re.compile(r"^(好的|好的呢|没问题|当然可以|当然没问题|完全可以|可以的)[！!，,。]?\s*(我来|让我|我将|我可以|我帮|我这就|以下|下面是|为您|为你|给你)", re.M),
+    re.compile(
+        r"^(?:好的|好的呢|没问题|当然可以|当然没问题|完全可以|可以的)[！!，,。]?\s*"
+        r"(?=(?:我来|让我|我将|我可以|我帮|我这就|以下|下面是|为您|为你|给你))",
+        re.M,
+    ),
     re.compile(r"^很高兴(为您|为你)(服务|解答|提供帮助)[！!，,。]?\s*", re.M),
     re.compile(r"^(尊敬的|亲爱的)?(用户|朋友|您好|你好)[！!，,。]?\s*"),
     # 结尾客套
@@ -277,11 +281,11 @@ def normalize_punctuation(text: str) -> str:
     """多个感叹号收敛为单个，连续句号收敛为省略号，多余空格折叠。
 
     换行符不受影响：仅将 3 个及以上连续换行收敛为 2 个，保留段落结构。
-    Markdown 围栏代码块与行内代码内的空白不受折叠影响。
+    Markdown 围栏代码块与行内代码内的标点与空白均受保护、不受改写。
     """
-    text = _MULTI_EXCLAMATION.sub("！", text)
-    text = _MULTI_DOTS.sub("……", text)
     protected, blocks = _protect_code(text)
+    protected = _MULTI_EXCLAMATION.sub("！", protected)
+    protected = _MULTI_DOTS.sub("……", protected)
     protected = _SPACES.sub(" ", protected)
     protected = _MULTI_NEWLINE.sub("\n\n", protected)
     return _restore_code(protected, blocks)

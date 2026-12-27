@@ -157,12 +157,10 @@ class TestBuildStateBlock(unittest.TestCase):
         block = build_state_block(self.now, "隔了两天", "下午 · 咖啡店打工")
         self.assertTrue(block.startswith("<time_context>"))
         self.assertTrue(block.endswith("</time_context>"))
-        self.assertIn("当前时间：2026年08月20日 周四 14:32", block)
+        self.assertNotIn("当前时间：", block)
         self.assertIn("距上次交流：隔了两天", block)
         self.assertIn("当前状态：下午 · 咖啡店打工", block)
         self.assertIn("以此为准", block)
-        # 墙钟只出现一次（合并块单一事实源）
-        self.assertEqual(block.count("当前时间"), 1)
 
     def test_gap_only(self):
         block = build_state_block(self.now, "隔了一天")
@@ -175,7 +173,7 @@ class TestBuildStateBlock(unittest.TestCase):
         self.assertIn("当前状态：正在吃早饭 · 心情平静", block)
 
     def test_no_wall_clock(self):
-        block = build_state_block(self.now, "隔了一天", "", include_wall_clock=False)
+        block = build_state_block(self.now, "隔了一天", "")
         self.assertNotIn("当前时间", block)
         self.assertIn("距上次交流：隔了一天", block)
 
@@ -195,19 +193,19 @@ class TestBuildTimeBlock(unittest.TestCase):
         block = build_time_block(self.now, "隔了两天", "下午 · 咖啡店打工")
         self.assertTrue(block.startswith("<time_context>"))
         self.assertTrue(block.endswith("</time_context>"))
-        self.assertIn("当前时间：2026年08月20日 周四 14:32", block)
+        self.assertNotIn("当前时间：", block)
         self.assertIn("距上次交流：隔了两天", block)
         self.assertIn("当前时段：下午 · 咖啡店打工", block)
         self.assertIn("以此为准", block)
 
     def test_minimal_block_no_gap_no_slot(self):
         block = build_time_block(self.now)
-        self.assertIn("当前时间：", block)
+        self.assertNotIn("当前时间：", block)
         self.assertNotIn("距上次交流", block)
         self.assertNotIn("当前时段", block)
 
     def test_no_wall_clock(self):
-        block = build_time_block(self.now, "隔了一天", "", include_wall_clock=False)
+        block = build_time_block(self.now, "隔了一天", "")
         self.assertNotIn("当前时间", block)
         self.assertIn("距上次交流：隔了一天", block)
 

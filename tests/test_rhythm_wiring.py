@@ -124,55 +124,19 @@ class TestRhythmHeatReadsPrevSeen(unittest.TestCase):
                         self.assertNotIn("_last_user_ts", _attr_chain(k.value))
 
 
-class TestDelayFusionWiring(unittest.TestCase):
-    """apply_rhythm_delay 接线：延迟融合必须在 rhythm_enable 守卫内、
-    且在 cron/命令/空文本早退之后（这些已在 _typing_delay_before_send 顶部，
-    这里只钉融合调用本身读热度的方式与既有 rhythm_heat 一致）。"""
+class TestDelaySimplificationWiring(unittest.TestCase):
+    """极简打字延迟接线：一步 compute_delay + 3 参数，无冗余分段/窗口键。"""
 
-    def test_apply_rhythm_delay_used(self):
-        tree = _parse()
-        found = any(
-            isinstance(n, ast.Call)
-            and isinstance(n.func, ast.Name)
-            and n.func.id == "apply_rhythm_delay"
-            for n in ast.walk(tree)
-        )
-        self.assertTrue(found, "main.py 必须调用 apply_rhythm_delay 做延迟融合")
-
-    def test_window_keys_read_via_time_f(self):
-        """4 个窗口键必须经 _time_f（float 安全读取）取值，非法回落默认。"""
-        tree = _parse()
-        timef = None
-        for n in ast.walk(tree):
-            if isinstance(n, ast.FunctionDef) and n.name == "_time_f":
-                timef = n
-                break
-        self.assertIsNotNone(timef, "main.py 缺少 _time_f 助手")
-        src = ast.dump(_parse())
-        for key in (
-            "rhythm_delay_hot_min",
-            "rhythm_delay_hot_max",
-            "rhythm_delay_cold_min",
-            "rhythm_delay_cold_max",
-        ):
-            self.assertIn(key, src, f"窗口键 {key} 未在 main.py 中被读取")
-        self.assertNotIn("rhythm_delay_factor", src, "旧乘法系数键必须彻底移除")
-
-
-class TestSegmentGapWiring(unittest.TestCase):
-    """v3.7.1 段间隔可配置接线：调用点必须传五键配置参数。"""
-
-    def test_call_site_reads_config(self):
-        with open(_MAIN, encoding="utf-8") as f:
-            src = f.read()
-        for key in ("split_gap_min", "split_gap_max", "split_gap_long_prob",
-                    "split_gap_long_min", "split_gap_long_max"):
-            self.assertIn(key, src, f"segment_gap 调用点缺 {key}")
-        # 调用必须发生在 _split_send_bubbles 内
-        func = _find_func(_parse(), "_split_send_bubbles")
-        fsrc = ast.dump(func)
-        self.assertIn("segment_gap", fsrc, "分段发送必须经 segment_gap 取间隔")
-        self.assertIn("split_gap_min", fsrc)
+    def test_compute_delay_used_and_dead_keys_removed(self):
+        func = _find_func(_parse(), "_typing_delay_before_send")
+        src = ast.dump(func)
+        self.assertIn("compute_delay", src)
+        self.assertIn("settle_delay", src)
+        self.assertIn("delay_min", src)
+        self.assertIn("delay_max", src)
+        self.assertNotIn("apply_rhythm_delay", src)
+        self.assertNotIn("total_delay_cap", src)
+        self.assertNotIn("rhythm_delay_hot_min", src)
 
 
 if __name__ == "__main__":

@@ -198,21 +198,37 @@ def _is_connection_unavailable_error(error) -> bool:
 
 
 
-# 明确支持 set_input_status 的平台 id 关键字（NapCat 对 QQ 的扩展动作）。
-# 不在名单里的 platform_id 直接跳过，避免在抖音等平台白跑一轮失败。
-_SUPPORTED_PLATFORM_HINTS = ("qq", "napcat")
+# 已知不支持 NapCat set_input_status 的非 QQ 桥接平台关键字（即使走 aiocqhttp 适配器）。
+# v4.3.13（D-1）：改为黑名单跳过已知非 QQ 桥接平台，未知或默认 aiocqhttp/onebot
+# platform_id 允许首次探测（若协议端确实不支持，仍由 _is_unsupported_error 按平台自动停用）。
+_UNSUPPORTED_PLATFORM_HINTS = (
+    "douyin",
+    "tiktok",
+    "wechat",
+    "wecom",
+    "telegram",
+    "discord",
+    "lark",
+    "feishu",
+    "dingtalk",
+    "slack",
+    "bilibili",
+    "line",
+    "matrix",
+)
 
 
 def _platform_may_support(platform_id: str) -> bool:
     """该 platform_id 是否可能支持 set_input_status。
 
-    白名单按关键字匹配（QQ/NapCat 系）。未知平台返回 False 以求稳——
-    该动作只在 QQ 客户端有实际意义，其它平台即使调用成功也不会显示。
+    仅前置跳过已知的非 QQ 桥接平台（抖音/微信/Telegram/Discord 等）；
+    默认 ``aiocqhttp`` / ``onebot`` 或自定义 QQ 实例名允许首次探测，
+    不支持时由错误判定自动按平台停用。
     """
     pid = str(platform_id or "").strip().lower()
     if not pid:
-        return False
-    return any(h in pid for h in _SUPPORTED_PLATFORM_HINTS)
+        return True
+    return not any(h in pid for h in _UNSUPPORTED_PLATFORM_HINTS)
 
 
 class TypingPresence:
@@ -357,7 +373,9 @@ class TypingPresence:
                 self._user_id = user_id
                 self._session_key = session_key
                 self._interval = max(MIN_INTERVAL, float(interval or DEFAULT_INTERVAL))
-                await self._send_once(bot, user_id, platform_id, self_id)
+                # v4.3.13（P2）：退避窗口内不再硬发首帧，交由 _loop 等退避到期再试。
+                if self._backoff_until.get(platform_id, 0.0) <= self._clock():
+                    await self._send_once(bot, user_id, platform_id, self_id)
                 task = asyncio.create_task(
                     self._loop(
                         bot,
@@ -492,6 +510,9 @@ class TypingPresence:
                     await self._sleep(float(min(backoff, remaining)))
                     if platform_id in self._disabled_platforms or clock() >= deadline:
                         break
+                    # v4.3.13（P2）：退避睡完直接发下一帧，避免 backoff + interval 双睡。
+                    await self._send_once(bot, user_id, platform_id, self_id)
+                    continue
                 await self._sleep(float(min(interval, max(0.0, deadline - clock()))))
                 if platform_id in self._disabled_platforms or clock() >= deadline:
                     break

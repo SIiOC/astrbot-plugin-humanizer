@@ -109,8 +109,8 @@ const navItems = routes
     group: (r.meta?.group as string) || '其他',
   }))
 
-// v4.8.0：导航按「用户任务」分组，路由与后端 API 完全不变。
-const NAV_GROUPS = ['像个人', '别被识破', '主动找人', '调校排障']
+// v4.8.0 / v4.3.13：导航按功能分组（中性短词），路由与后端 API 完全不变。
+const NAV_GROUPS = ['核心', '规则', '主动', '系统']
 const navGroups = NAV_GROUPS.map(name => ({
   name,
   items: navItems.filter(item => item.group === name),
@@ -378,7 +378,7 @@ onMounted(async () => {
   display: none;
 }
 
-/* v4.8.0：任务分组导航（组名 + 细竖线分隔，窄屏隐藏组名） */
+/* v4.8.0 / v4.3.13：任务分组导航（适配 AstrBot iframe 900-1320px 宽度） */
 .nav-group {
   display: inline-flex;
   align-items: center;
@@ -387,29 +387,44 @@ onMounted(async () => {
 }
 .nav-group + .nav-group {
   margin-left: 4px;
-  padding-left: 10px;
+  padding-left: 8px;
   border-left: 1px solid var(--hz-border);
 }
 .nav-group-label {
-  margin-right: 2px;
-  font-size: 10.5px;
-  letter-spacing: 0.08em;
+  margin-right: 4px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: rgba(76, 54, 30, 0.06);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.04em;
   color: var(--hz-text-3);
+  user-select: none;
 }
-@media (max-width: 1320px) {
+@media (max-width: 1280px) {
   .nav-group-label {
     display: none;
   }
+  .nav-item {
+    padding: 6px 10px;
+    font-size: 13px;
+  }
+}
+@media (max-width: 1040px) {
   .nav-group + .nav-group {
-    margin-left: 0;
-    padding-left: 0;
-    border-left: 0;
+    margin-left: 2px;
+    padding-left: 6px;
+  }
+  .brand-text {
+    display: none;
   }
 }
 /* v4.8.1 自检：手机上让出导航空间，并用渐变提示「右侧还有页面可滑」 */
 @media (max-width: 720px) {
-  .brand-text {
-    display: none;
+  .nav-group + .nav-group {
+    margin-left: 0;
+    padding-left: 0;
+    border-left: 0;
   }
   .hz-nav-inner {
     padding: 0 14px;
@@ -425,8 +440,8 @@ onMounted(async () => {
 .nav-item {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 7px 14px;
+  gap: 5px;
+  padding: 6px 12px;
   border-radius: var(--hz-radius-pill);
   font-size: 13.5px;
   color: var(--hz-text-2);

@@ -107,12 +107,10 @@ class TestTimeStateStoreV3(unittest.TestCase):
             store = self._store(tmp)
             store.save(
                 {"a:1": 100.0, "b:2": 200.0},
-                {"a:1": 10.0, "b:2": 20.0},
                 {"a:1": 90.0, "b:2": 150.0},
                 {"a:1": 100.0},
             )
             self.assertEqual(store.load(), {"a:1": 100.0, "b:2": 200.0})
-            self.assertEqual(store.load_first_seen(), {"a:1": 10.0, "b:2": 20.0})
             self.assertEqual(
                 store.load_sides(),
                 ({"a:1": 90.0, "b:2": 150.0}, {"a:1": 100.0}),
@@ -133,7 +131,6 @@ class TestTimeStateStoreV3(unittest.TestCase):
             )
             store = self._store(tmp)
             self.assertEqual(store.load(), {"a:1": 100.0})
-            self.assertEqual(store.load_first_seen(), {"a:1": 5.0})
             self.assertEqual(store.load_sides(), ({}, {}))  # 缺键 → 空表，调用方回填
 
     def test_garbage_file(self):

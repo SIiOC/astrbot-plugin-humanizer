@@ -133,83 +133,52 @@ class TestSulkyFeed(unittest.TestCase):
 
 class TestDecayAndSoothe(unittest.TestCase):
     def test_in_track_activity(self):
-        """v4.0 Phase 6：衰减+安抚下沉纯函数 emotion.decay_and_soothe。
-
-        _track_activity 仍必须触发该推进（传 text 与可配置安抚词），
-        纯函数内保留逐条衰减/安抚检测/转 appy 三要素。
-        """
         func = _find_func(_parse(), "_track_activity")
         src = _dumps(func)
-        self.assertIn("decay_and_soothe", src, "_track_activity 必须触发情绪推进")
+        self.assertIn("advance_on_user_message", src, "_track_activity 必须触发单轴情绪推进")
         self.assertIn("emotion_soothe_words", src, "安抚词必须可配置")
-        pure = _find_emotion_func("decay_and_soothe")
+        pure = _find_emotion_func("advance_on_user_message")
         psrc = _dumps(pure)
-        self.assertIn("decay", psrc, "必须逐条衰减")
+        self.assertIn("decay_time", psrc, "必须按单一连续半衰期衰减")
         self.assertIn("hit_soothe", psrc, "必须检测安抚词")
-        self.assertIn("bump_appy", psrc, "安抚命中必须转 appy")
 
     def test_decay_before_soothe(self):
-        """v4.1.0 顺序契约（三段）：逐条衰减 → 热度漂移 → 安抚命中。
-
-        衰减在先、安抚在后——冷却中的安抚依然能被感知；热度漂移居中——
-        安抚保持在最后，明说的好话总能赢下基调（按行号比源码序）。
-        v4.1.0 起逐条衰减改走无地板的 decay_raw()（组合链内不判地板，
-        否则漂移增量被清零吞掉；decay() 单独调用的地板契约不变），锚点随之迁移。
-        """
-        func = _find_emotion_func("decay_and_soothe")
+        func = _find_emotion_func("advance_on_user_message")
         decay_lineno = next(
             n.lineno
             for n in ast.walk(func)
             if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
-            and n.func.id == "decay_raw"
+            and n.func.id == "decay_time"
         )
-        drift_lineno = next(
+        soothe_lineno = next(
             n.lineno
             for n in ast.walk(func)
             if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
-            and n.func.id == "heat_drift"
+            and n.func.id == "hit_soothe"
         )
-        appy_lineno = next(
-            n.lineno
-            for n in ast.walk(func)
-            if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
-            and n.func.id == "bump_appy"
-        )
-        self.assertLess(decay_lineno, drift_lineno, "必须先衰减后漂移（按行号）")
-        self.assertLess(drift_lineno, appy_lineno, "必须先漂移后安抚（按行号）")
+        self.assertLess(decay_lineno, soothe_lineno, "必须先时间衰减后安抚（按行号）")
 
     def test_first_contact_guard_in_pure_layer(self):
-        """初见守卫钉在纯层：prev_seen_ts 缺失时 heat 按 warm 处理。"""
-        func = _find_emotion_func("decay_and_soothe")
+        func = _find_emotion_func("advance_on_user_message")
         src = _dumps(func)
-        self.assertIn("prev_seen_ts", src, "decay_and_soothe 必须接收 prev_seen_ts")
-        self.assertIn("warm", src, "守卫回落档必须是 warm（无漂移）")
+        self.assertIn("prev_seen_ts", src, "advance_on_user_message 必须接收 prev_seen_ts")
+        self.assertIn("hot", src, "仅热聊升温，冷场不扣分")
 
     def test_heat_coupling_wired(self):
-        """v4.1.0：_track_activity 必须把热度耦合进情绪推进。
-
-        - decay_and_soothe 调用传 heat / prev_seen_ts / hot_drift / cold_drift；
-        - 热度由 rhythm_heat 同源计算（第 2 参 snap.prev_seen，防恒 hot 契约
-          由 test_rhythm_wiring::test_second_arg_is_prev_seen 全量覆盖）；
-        - emotion_heat_drift_enable 开关守卫（默认开，可关）。
-        """
         func = _find_func(_parse(), "_track_activity")
         calls = [
             n for n in ast.walk(func)
             if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
-            and n.func.id == "decay_and_soothe"
+            and n.func.id == "advance_on_user_message"
         ]
-        self.assertTrue(calls, "_track_activity 必须调用 decay_and_soothe")
+        self.assertTrue(calls, "_track_activity 必须调用 advance_on_user_message")
         for call in calls:
             kw = {k.arg for k in call.keywords}
-            for want in ("heat", "prev_seen_ts", "hot_drift", "cold_drift", "soothe_boost"):
-                self.assertIn(want, kw, f"decay_and_soothe 调用缺 {want}= 参数")
+            for want in ("heat", "prev_seen_ts", "mode", "soothe_words"):
+                self.assertIn(want, kw, f"advance_on_user_message 调用缺 {want}= 参数")
         src = _dumps(func)
         self.assertIn("rhythm_heat", src, "热度必须经 rhythm_heat 同源计算")
-        self.assertIn("emotion_heat_drift_enable", src, "热度耦合必须有独立开关")
         self.assertIn("_time_snapshot", src, "热度读取必须走 _time_snapshot 快照")
-        # v4.1.0 审查强化：heat 变量的值必须就是 _track_activity 内的
-        # rhythm_heat 调用结果（防"快照在别处、heat 传字面量"的字符串级假绿）
         heat_assigns = [
             n for n in ast.walk(func)
             if isinstance(n, ast.Assign)
@@ -223,23 +192,15 @@ class TestDecayAndSoothe(unittest.TestCase):
         )
 
     def test_time_activity_handler_precedes_track_activity(self):
-        """v4.1.0：_prev_seen 轮转 handler 必须先于情绪读点（同优先级按定义序）。
-
-        _track_time_activity（轮转 _last_seen→_prev_seen）定义在 _track_activity
-        （读 snap.prev_seen 计算热度）之前，是"热度=距上一条消息的间隔"语义
-        的前提；若未来重构挪动定义顺序，本契约先红。
-        """
         tree = _parse()
         time_lineno = _find_func(tree, "_track_time_activity").lineno
         track_lineno = _find_func(tree, "_track_activity").lineno
         self.assertLess(
             time_lineno, track_lineno,
-            "_track_time_activity 必须定义在 _track_activity 之前"
-            "（否则情绪热度读到的是 N-2 条消息的间隔）",
+            "_track_time_activity 必须定义在 _track_activity 之前",
         )
 
-    def test_schema_heat_keys(self):
-        """schema：emotion 组四个耦合键与默认值（true / 0.2 / 0.10 / 0.2）。"""
+    def test_schema_simplified_emotion_keys(self):
         import json
 
         schema_path = os.path.join(
@@ -249,10 +210,17 @@ class TestDecayAndSoothe(unittest.TestCase):
         with open(schema_path, encoding="utf-8") as f:
             schema = json.load(f)
         items = schema["emotion"]["items"]
-        self.assertTrue(items["emotion_heat_drift_enable"]["default"])
-        self.assertAlmostEqual(items["emotion_hot_drift"]["default"], 0.2)
-        self.assertAlmostEqual(items["emotion_cold_drift"]["default"], 0.10)
-        self.assertAlmostEqual(items["emotion_soothe_boost"]["default"], 0.2)
+        self.assertEqual(
+            set(items),
+            {
+                "emotion_enable",
+                "emotion_mode",
+                "emotion_cold_war",
+                "cold_war_thresholds_days",
+                "emotion_soothe_words",
+            },
+        )
+        self.assertEqual(items["emotion_mode"]["default"], "balanced")
 
 
 class TestInjection(unittest.TestCase):
@@ -311,20 +279,12 @@ class TestPersistence(unittest.TestCase):
         self.assertIn("_persona_store", src, "terminate 刷盘路径必须包含 persona_state")
         self.assertIn("prune", src, "落盘前必须 prune 陈旧会话")
 
-    def test_cap_applied(self):
-        """emotion_intensity_cap 必须被接线（_apply_cap 在两个喂点使用）。
-
-        v4.0 Phase 6：sulky 喂点下沉后，cap 应用于新端口 `_feed_sulky_emotion`
-        （由 main 注入 ProactiveState），appy 喂点仍在 _track_activity。
-        """
+    def test_sulky_feed_gated_by_pout_and_mode_params(self):
         tree = _parse()
-        cap_helper = _find_func(tree, "_apply_cap")
-        self.assertIn("emotion_intensity_cap", _dumps(cap_helper))
         sulky = _find_func(tree, "_feed_sulky_emotion")
-        track = _find_func(tree, "_track_activity")
-        self.assertIn("_apply_cap", _dumps(sulky), "sulky 喂点必须过 cap")
-        self.assertIn("_apply_cap", _dumps(track), "appy 喂点必须过 cap")
-        # 端口接线：main 必须把 sulky 端口注入状态容器
+        src = _dumps(sulky)
+        self.assertIn("proactive_pout_on_unanswered", src, "sulky 喂点必须受 pout 开关约束")
+        self.assertIn("resolve_mode_params", src, "sulky 喂点必须按情绪档位取步长与封顶")
         init_src = _dumps(_find_func(tree, "__init__"))
         self.assertIn("sulky_feed", init_src, "main 必须注入 sulky 喂点端口")
 

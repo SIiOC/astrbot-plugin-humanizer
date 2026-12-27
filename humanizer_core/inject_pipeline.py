@@ -57,23 +57,17 @@ class InjectorSpec:
 
 
 # 声明表：**顺序随意**，执行顺序由 priority 决定（order_injectors 排序）。
-# 语义顺序：成长档案 → 时间 → 成长处境 → 发送纪律 → 情绪 → 规则 →
-# 语言趋同 → 风格 → 检索示例。
+# 语义顺序：时间 → 发送纪律 → 情绪 → 规则 → 语言趋同 → 风格 → 检索示例。
 #
 # v4.3.7（R7-A/R7-F）：落点按「内容稳定性」分层，而不是按业务域。
 # 原则（AstrBot 官方 on_llm_request 文档明确警告过）：
 #   每轮都会变的内容写进 system_prompt 会让服务端 prompt cache 前缀每轮失效，
 #   官方量化口径是「约 7–20 倍价格」，同时抬高首 token 延迟。
 # 因此：
-#   system       —— 跨轮稳定：成长档案摘要、发送纪律、说话风格（按会话稳定）
-#   extra_tail   —— 每轮变化：情绪强度、语言趋同观察、检索示例、时间、成长处境
+#   system       —— 跨轮稳定：发送纪律、说话风格（按会话稳定）
+#   extra_tail   —— 每轮变化：情绪温度、语言趋同观察、检索示例、时间
 #   extra_tail_or_system —— 规则（优先贴尾，旧框架回退 system）
-# 本次调整的三项：emotion / lang / examples 从 system 移到 extra_tail。
 _DECLARED: tuple[InjectorSpec, ...] = (
-    InjectorSpec(
-        name="growth", label="成长档案", priority=5,
-        record_key="growth", handler="_produce_growth_text", placement="system",
-    ),
     InjectorSpec(
         name="time",
         label="时间上下文",
@@ -81,11 +75,6 @@ _DECLARED: tuple[InjectorSpec, ...] = (
         record_key="time",
         handler="_produce_time_text",
         placement="extra_tail",
-    ),
-    InjectorSpec(
-        name="growth_state", label="成长处境", priority=15,
-        record_key="growth_state", handler="_produce_growth_state_text",
-        placement="extra_tail", depends_on=("growth",),
     ),
     InjectorSpec(
         name="discipline",
@@ -166,9 +155,7 @@ INJECTOR_BY_NAME: dict[str, InjectorSpec] = {spec.name: spec for spec in INJECTO
 # 默认不触发；只有病态膨胀才截断，绝不改变正常轮的注入内容。
 # ---------------------------------------------------------------------------
 MAX_CHARS_BY_NAME: dict[str, int] = {
-    "growth": 700,          # 实测 0（live growth.enabled=false）；identity_budget 600
     "time": 900,            # 实测 269
-    "growth_state": 360,    # situation_budget 260 + 页眉
     "discipline": 420,      # 固定文案 360
     "emotion": 240,         # 实测 33
     "rules": 1500,          # INJECT_MAX_RULES=20 × INJECT_MAX_CONTENT=60

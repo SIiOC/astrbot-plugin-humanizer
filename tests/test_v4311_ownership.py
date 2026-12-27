@@ -75,9 +75,18 @@ class TestMainOwnershipWiring(unittest.TestCase):
         self.assertNotIn('self._life_block(), "当前状态"', self.src)
 
     def test_gap_off_path_includes_guard(self):
-        self.assertIn("STATE_OWNERSHIP_GUARD", self.src)
-        # 导入 1 处 + gap 关闭早退分支实际拼装 1 处
-        self.assertGreaterEqual(self.src.count("STATE_OWNERSHIP_GUARD"), 2)
+        # v4.3.13（A-3）：移除 enable_gap=False 的早退分支后，所有非空状态行统一经
+        # resolve_context_gates → build_state_block 输出，而 build_state_block
+        # 对非空 state_text 无条件附带 STATE_OWNERSHIP_GUARD。
+        self.assertIn("resolve_context_gates", self.src)
+        self.assertIn("build_state_block(", self.src)
+        block = build_state_block(
+            datetime(2026, 4, 15, 19, 30),
+            "",
+            "你正在：吃晚饭",
+            state_label="你自己当前状态",
+        )
+        self.assertIn(STATE_OWNERSHIP_GUARD, block)
 
 
 if __name__ == "__main__":

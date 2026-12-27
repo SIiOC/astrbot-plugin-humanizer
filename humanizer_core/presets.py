@@ -12,47 +12,38 @@ from __future__ import annotations
 from typing import Any, Mapping
 
 # 时间感知：simple=只保留 gap + 生活状态；standard=加节奏/连续性/历法；
-# full=再加双向最后发言与相识天数。
+# full=再加双向最后发言。
 TIME_MODES: dict[str, dict[str, Any]] = {
     "custom": {},
     "simple": {
         "rhythm_enable": False,
         "continuity_inject": False,
         "include_calendar": False,
-        "include_first_seen": False,
         "include_last_chat": False,
     },
     "standard": {
-        "include_first_seen": False,
         "include_last_chat": False,
     },
-    # v4.3.1（A2）：full 档原为空表 ≡ standard，注释与 schema hint 承诺的
-    # 「双向间隔/相识天数」从未开启（细分默认 false）。补齐 True 覆盖，
-    # 使 full 真正兑现「+双向最后发言与相识天数」。
     "full": {
-        "include_first_seen": True,
         "include_last_chat": True,
     },
 }
 
-# 情绪：simple=只留基础惯性 + 时间衰减；standard=加热度耦合/安抚；
-# full=再加重逢与冷落弧线。
+# 情绪档位：light=轻柔 / balanced=均衡 / expressive=明显，仅控制情绪强度与半衰期，
+# 不劫持用户显式配置的 emotion_cold_war（冷落弧线由独立开关或顶层人格预设控制）。
+# 兼容保留旧档位名 simple/standard/full 的历史覆盖表。
 EMOTION_MODES: dict[str, dict[str, Any]] = {
     "custom": {},
+    "light": {},
+    "balanced": {},
+    "expressive": {},
     "simple": {
-        "emotion_heat_drift_enable": False,
-        "emotion_reunion_inject": False,
         "emotion_cold_war": False,
-        "emotion_soothe_boost": 0.0,
     },
     "standard": {
         "emotion_cold_war": False,
     },
-    # v4.3.1（A2）：full 档原为空表 ≡ standard，注释与 schema hint 承诺的
-    # 「重逢/冷落弧线」中弧线从未开启（emotion_cold_war 细分默认 false）。
-    # 补齐 True 覆盖，使 full 真正兑现「+重逢与冷落弧线」。
     "full": {
-        "emotion_reunion_inject": True,
         "emotion_cold_war": True,
     },
 }
@@ -98,11 +89,11 @@ def preset_value(groups: Mapping[str, Mapping[str, Any]] | None, mode: Any, key:
 
 PROFILES: dict[str, dict[str, str]] = {
     "custom": {},
-    "reserved": {"time": "simple", "emotion": "simple", "proactive": "reserved"},
-    "natural": {"time": "standard", "emotion": "standard", "proactive": "standard"},
-    "clingy": {"time": "full", "emotion": "full", "proactive": "clingy"},
+    "reserved": {"time": "simple", "emotion": "light", "proactive": "reserved"},
+    "natural": {"time": "standard", "emotion": "balanced", "proactive": "standard"},
+    "clingy": {"time": "full", "emotion": "expressive", "proactive": "clingy"},
     # 工作：安静优先（关闭主动），其余按克制档
-    "work": {"time": "simple", "emotion": "simple", "proactive": "reserved"},
+    "work": {"time": "simple", "emotion": "light", "proactive": "reserved"},
 }
 
 PROFILE_LABELS: dict[str, str] = {
@@ -113,9 +104,15 @@ PROFILE_LABELS: dict[str, str] = {
     "work": "工作",
 }
 
-# 人格的额外硬覆盖（不属于任何域档位表的键）
+# 人格的额外硬覆盖（不属于域强度档位表的键）
 PROFILE_EXTRA: dict[str, dict[str, dict[str, Any]]] = {
-    "work": {"proactive": {"enable_proactive": False}},
+    "reserved": {"emotion": {"emotion_cold_war": False}},
+    "natural": {"emotion": {"emotion_cold_war": False}},
+    "clingy": {"emotion": {"emotion_cold_war": True}},
+    "work": {
+        "emotion": {"emotion_cold_war": False},
+        "proactive": {"enable_proactive": False},
+    },
 }
 
 _DOMAIN_TABLES: dict[str, Mapping[str, Mapping[str, Any]]] = {

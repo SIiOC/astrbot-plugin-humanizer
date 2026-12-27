@@ -592,6 +592,7 @@ class KBService:
             kb = await self._maybe_await(manager.get_kb_by_name(kb_name)) if hasattr(manager, "get_kb_by_name") else None
             if not self._current_generation(kb_name, generation):
                 return
+            rerank_synced = True
             if kb is None:
                 kb = await self._maybe_await(
                     manager.create_kb(
@@ -633,18 +634,25 @@ class KBService:
                                 f"[HumanStyle] 知识库 {kb_name} 配置已同步（描述/rerank）",
                             )
                         else:
+                            if need_rerank:
+                                rerank_synced = False
                             self._log(
                                 "warning",
                                 f"[HumanStyle] 知识库 {kb_name} 配置同步未生效（框架回滚），"
                                 "检查 embedding/rerank 供应商后可用 /style_index 重试",
                             )
                     except Exception as exc:
+                        if need_rerank:
+                            rerank_synced = False
                         self._log(
                             "warning", f"[HumanStyle] 知识库 {kb_name} 配置同步失败: {exc}"
                         )
                 if not self._current_generation(kb_name, generation):
                     return
-            self.rerank_applied[kb_name] = wanted_rerank
+            # v4.3.13（B-6）：仅在 rerank 实际生效时写入 rerank_applied，
+            # update_kb 回滚/异常时不掩盖漂移检测。
+            if rerank_synced:
+                self.rerank_applied[kb_name] = wanted_rerank
 
             builtin_texts = [
                 row["content"] for row in rows
@@ -664,6 +672,7 @@ class KBService:
             upload_groups = [("__内置_", builtin_texts), ("__用户_", user_texts)]
             group_size = max(1, int(self.ports.upload_group_size or 200))
             batch_size = max(1, int(self.ports.upload_batch_size or self.KB_UPLOAD_BATCH_SIZE))
+            groups_to_skip_upload: set[str] = set()
 
             try:
                 can_list = self.ports.list_all_documents is not None or hasattr(kb, "list_documents")
@@ -674,11 +683,13 @@ class KBService:
                     fp_match = bool(fingerprint and marker and marker.get("fingerprint") == fingerprint)
                     statuses = []
                     for prefix, group_texts in upload_groups:
+                        actual = sum(1 for name in names if f"{kb_name}{prefix}" in str(name))
                         if not group_texts:
-                            statuses.append((prefix, group_texts, True))
+                            # v4.3.13（B-6）：该分组已清空但库内仍有旧文档时，
+                            # 标记为未完成，触发下方清理分支删掉陈旧文档。
+                            statuses.append((prefix, group_texts, actual == 0))
                             continue
                         expected = (len(group_texts) + group_size - 1) // group_size
-                        actual = sum(1 for name in names if f"{kb_name}{prefix}" in str(name))
                         statuses.append((prefix, group_texts, actual >= expected))
                     complete = bool(statuses and all(ok for _, _, ok in statuses))
                     if complete and (fp_match or marker is None):
@@ -700,7 +711,32 @@ class KBService:
                             )
                         return
                     for prefix, group_texts, is_complete in statuses:
-                        if not group_texts or (is_complete and fp_match):
+                        if is_complete and fp_match:
+                            # v4.3.13（B-6）：部分分组缺失恢复时，已完整的分组既不删也不重复上传
+                            groups_to_skip_upload.add(prefix)
+                            continue
+                        if not group_texts:
+                            stale_docs = [
+                                doc
+                                for doc in docs
+                                if f"{kb_name}{prefix}" in str(self._get_attr(doc, "doc_name", ""))
+                            ]
+                            if not stale_docs:
+                                continue
+                            for doc in stale_docs:
+                                try:
+                                    await self._maybe_await(
+                                        kb.delete_document(self._get_attr(doc, "doc_id", ""))
+                                    )
+                                except Exception as exc:  # noqa: BLE001
+                                    self._log(
+                                        "debug",
+                                        f"[HumanStyle] 知识库 {kb_name}{prefix} 残留空组文档删除失败: {exc}",
+                                    )
+                            self._log(
+                                "info",
+                                f"[HumanStyle] 知识库 {kb_name}{prefix} 语料已清空，已清理 {len(stale_docs)} 个旧文档",
+                            )
                             continue
                         # 指纹变化（内容/模型换血）或分组不完整：清理旧组重传
                         reason = (
@@ -749,7 +785,7 @@ class KBService:
 
             upload_ok = True
             for prefix, group_texts in upload_groups:
-                if not group_texts:
+                if not group_texts or prefix in groups_to_skip_upload:
                     continue
                 for offset in range(0, len(group_texts), group_size):
                     if not self._current_generation(kb_name, generation):

@@ -1,109 +1,60 @@
 # -*- coding: utf-8 -*-
-"""v3.7.0 情绪时间衰减 + 重逢指令单测（纯函数，零 astrbot 依赖）。"""
+"""单轴情绪时间衰减单调性与持久化迁移测试。"""
 
+import json
+import tempfile
 import unittest
+from pathlib import Path
 
-from humanizer_core.emotion import (  # noqa: E402
-    REUNION_LABELS,
-    decay_time,
-    neutral_state,
-    reunion_directive,
-)
-
-HOUR = 3600.0
+from humanizer_core.emotion import decay_time, reunion_directive
+from humanizer_core.state import PersonaStateStore
 
 
-def _sulky(v=0.8):
-    return {"emotion": "sulky", "intensity": v}
+class TestMonotonicSingleHalfLifeDecay(unittest.TestCase):
+    def test_exact_half_life(self):
+        st = {"mood": -0.8}
+        after = decay_time(st, 6 * 3600, half_life_hours=6.0)
+        self.assertAlmostEqual(after["mood"], -0.4, places=3)
+
+    def test_no_rebound_across_two_day_boundary(self):
+        """回归 R8-C F5：2 天边界附近必须严格单调，绝不出现 32 倍反弹。"""
+        st = {"mood": -0.8}
+        before_2d = abs(decay_time(st, 1.999 * 86400, half_life_hours=6.0)["mood"])
+        at_2d = abs(decay_time(st, 2.000 * 86400, half_life_hours=6.0)["mood"])
+        after_2d = abs(decay_time(st, 2.001 * 86400, half_life_hours=6.0)["mood"])
+        self.assertGreaterEqual(before_2d, at_2d)
+        self.assertGreaterEqual(at_2d, after_2d)
+
+    def test_reunion_works_even_after_mood_decayed_to_zero(self):
+        decayed = decay_time({"mood": -0.6}, 5 * 86400, half_life_hours=6.0)
+        self.assertAlmostEqual(decayed["mood"], 0.0, places=3)
+        self.assertTrue(reunion_directive(decayed, "days"))
 
 
-def _appy(v=0.6):
-    return {"emotion": "appy", "intensity": v}
-
-
-class TestDecayTime(unittest.TestCase):
-    def test_half_life_math(self):
-        # 一个半衰期：强度减半
-        st = decay_time(_sulky(0.8), 8 * HOUR, 8.0)
-        self.assertEqual(st["emotion"], "sulky")
-        self.assertAlmostEqual(st["intensity"], 0.4, places=3)
-        # 两个半衰期：再减半
-        st2 = decay_time(_sulky(0.8), 16 * HOUR, 8.0)
-        self.assertAlmostEqual(st2["intensity"], 0.2, places=3)
-
-    def test_falls_to_neutral_below_floor(self):
-        # 0.8 × 0.5^3 = 0.1 < NEUTRAL_FLOOR → neutral
-        st = decay_time(_sulky(0.8), 24 * HOUR, 8.0)
-        self.assertEqual(st, neutral_state())
-
-    def test_zero_elapsed_noop(self):
-        self.assertEqual(decay_time(_sulky(0.8), 0, 8.0), _sulky(0.8))
-
-    def test_negative_elapsed_noop(self):
-        # 时钟回拨防御：负时长不衰减也不增强
-        self.assertEqual(decay_time(_sulky(0.8), -5 * HOUR, 8.0), _sulky(0.8))
-
-    def test_nan_elapsed_noop(self):
-        self.assertEqual(decay_time(_sulky(0.8), float("nan"), 8.0), _sulky(0.8))
-
-    def test_half_life_zero_is_kill_switch(self):
-        self.assertEqual(decay_time(_sulky(0.8), 48 * HOUR, 0.0), _sulky(0.8))
-        self.assertEqual(decay_time(_sulky(0.8), 48 * HOUR, -1.0), _sulky(0.8))
-
-    def test_invalid_elapsed_string_noop(self):
-        self.assertEqual(decay_time(_sulky(0.8), "abc", 8.0), _sulky(0.8))
-
-    def test_invalid_state_neutral(self):
-        self.assertEqual(decay_time({"emotion": "angry", "intensity": 0.5}, 8 * HOUR), neutral_state())
-        self.assertEqual(decay_time(None, 8 * HOUR), neutral_state())
-
-    def test_neutral_stays_neutral(self):
-        self.assertEqual(decay_time(neutral_state(), 48 * HOUR, 8.0), neutral_state())
-
-    def test_appy_decay_path(self):
-        st = decay_time(_appy(0.6), 8 * HOUR, 8.0)
-        self.assertEqual(st["emotion"], "appy")
-        self.assertAlmostEqual(st["intensity"], 0.3, places=3)
-
-
-class TestReunionDirective(unittest.TestCase):
-    def test_sulky_days_reunion_text(self):
-        text = reunion_directive(_sulky(0.8), "days")
-        self.assertIn("好几天没聊", text)
-        self.assertIn("淡了", text)
-
-    def test_sulky_long_absence_reunion_text(self):
-        text = reunion_directive(_sulky(0.8), "long_absence")
-        self.assertIn("好几天没聊", text)
-
-    def test_appy_reunion_text(self):
-        text = reunion_directive(_appy(0.6), "long_absence")
-        self.assertIn("有点开心", text)
-
-    def test_non_reunion_labels_empty(self):
-        for label in ("", "continuous", "short_break", "same_day", "overnight", None):
-            self.assertEqual(reunion_directive(_sulky(0.8), label), "")
-
-    def test_neutral_empty(self):
-        self.assertEqual(reunion_directive(neutral_state(), "days"), "")
-
-    def test_invalid_state_empty(self):
-        self.assertEqual(reunion_directive({"emotion": "x", "intensity": 1.0}, "days"), "")
-
-    def test_reunion_labels_content(self):
-        self.assertEqual(set(REUNION_LABELS), {"days", "long_absence"})
-
-
-class TestDecayThenReunionChain(unittest.TestCase):
-    def test_long_gap_sulky_decays_to_neutral_then_reunion_applies(self):
-        """端到端语义：隔三天（半衰 8h）sulky 归零 → 指令走重逢版而非常规 sulky。"""
-        st = decay_time(_sulky(0.8), 72 * HOUR, 8.0)
-        self.assertEqual(st, neutral_state())
-        # neutral 状态下重逢指令为空（平静重逢不需要情绪指令），
-        # 而「未衰减干净」的低强度 sulky 会拿到重逢文案——验证两档边界
-        low = decay_time(_sulky(0.8), 16 * HOUR, 8.0)  # 0.2，仍在场
-        self.assertEqual(reunion_directive(low, "days"), reunion_directive(low, "days"))
-        self.assertTrue(reunion_directive(low, "days"))
+class TestPersonaStateStoreMigration(unittest.TestCase):
+    def test_load_migrates_legacy_format_and_reads_new_format(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "persona_state.json"
+            p.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "emotions": {
+                            "u_old_sulky": {"emotion": "sulky", "intensity": 0.5, "ts": 1000.0},
+                            "u_old_appy": {"emotion": "appy", "intensity": 0.4, "ts": 1001.0},
+                            "u_new": {"mood": -0.35, "ts": 1002.0},
+                            "u_bad": {"emotion": "unknown", "intensity": "x"},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            store = PersonaStateStore(p)
+            loaded = store.load()
+            self.assertEqual(loaded["u_old_sulky"], {"mood": -0.5, "ts": 1000.0})
+            self.assertEqual(loaded["u_old_appy"], {"mood": 0.4, "ts": 1001.0})
+            self.assertEqual(loaded["u_new"], {"mood": -0.35, "ts": 1002.0})
+            self.assertNotIn("u_bad", loaded)
 
 
 if __name__ == "__main__":

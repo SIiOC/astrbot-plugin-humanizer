@@ -123,16 +123,18 @@ def _seg_active(seg: dict, now: datetime) -> bool:
     """
     nt = now.time()
     t1, t2 = seg["t1"], seg["t2"]
+    # v4.3.13（P2）：写 00:00-23:59 表示全天免打扰时，覆盖 23:59:00~23:59:59 整分钟
+    t2_eff = time(23, 59, 59, 999999) if t2 == time(23, 59) else t2
     days = seg["days"]
     wd = now.weekday()
     if t1 <= t2:
-        if not (t1 <= nt <= t2):
+        if not (t1 <= nt <= t2_eff):
             return False
         return days is None or wd in days
     # 跨天
     if nt >= t1:  # 晚间段，起始日=今天
         return days is None or wd in days
-    if nt <= t2:  # 凌晨段，起始日=昨天
+    if nt <= t2_eff:  # 凌晨段，起始日=昨天
         return days is None or ((wd - 1) % 7) in days
     return False
 

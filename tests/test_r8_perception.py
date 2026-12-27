@@ -73,21 +73,21 @@ class TestPresetTruthTable(unittest.TestCase):
 
     EXPECTED_COUNTS = {
         "custom": 0,
-        "natural": 3,
-        "clingy": 6,
-        "reserved": 11,
-        "work": 12,
+        "natural": 2,
+        "clingy": 4,
+        "reserved": 7,
+        "work": 8,
     }
 
     EXPECTED_COVERAGE = {
         "custom": {},
         "natural": {
-            "time": {"include_first_seen": False, "include_last_chat": False},
+            "time": {"include_last_chat": False},
             "emotion": {"emotion_cold_war": False},
         },
         "clingy": {
-            "time": {"include_first_seen": True, "include_last_chat": True},
-            "emotion": {"emotion_cold_war": True, "emotion_reunion_inject": True},
+            "time": {"include_last_chat": True},
+            "emotion": {"emotion_cold_war": True},
             "proactive": {
                 "proactive_followup_enable": True,
                 "proactive_pout_on_unanswered": True,
@@ -97,15 +97,11 @@ class TestPresetTruthTable(unittest.TestCase):
             "time": {
                 "continuity_inject": False,
                 "include_calendar": False,
-                "include_first_seen": False,
                 "include_last_chat": False,
                 "rhythm_enable": False,
             },
             "emotion": {
                 "emotion_cold_war": False,
-                "emotion_heat_drift_enable": False,
-                "emotion_reunion_inject": False,
-                "emotion_soothe_boost": 0.0,
             },
             "proactive": {
                 "proactive_followup_enable": False,
@@ -116,15 +112,11 @@ class TestPresetTruthTable(unittest.TestCase):
             "time": {
                 "continuity_inject": False,
                 "include_calendar": False,
-                "include_first_seen": False,
                 "include_last_chat": False,
                 "rhythm_enable": False,
             },
             "emotion": {
                 "emotion_cold_war": False,
-                "emotion_heat_drift_enable": False,
-                "emotion_reunion_inject": False,
-                "emotion_soothe_boost": 0.0,
             },
             "proactive": {
                 "proactive_followup_enable": False,
@@ -251,7 +243,7 @@ class TestExplainOverride(unittest.TestCase):
 
     def test_chain_order_is_complete_and_ordered(self):
         r = P.explain_override(
-            "time", "include_first_seen", profile="custom", mode="custom", raw=True,
+            "time", "include_last_chat", profile="custom", mode="custom", raw=True,
         )
         layers = [step["layer"] for step in r["chain"]]
         self.assertEqual(layers, ["profile_extra", "profile", "preset", "config"])
@@ -365,31 +357,25 @@ class TestContextGates(unittest.TestCase):
             rhythm_enable=True,
             continuity_inject=True,
             include_calendar=True,
-            include_first_seen=True,
             include_last_chat=True,
-            include_wall_clock=True,
             enable_life=True,
         )
         self.assertFalse(gates["gap"])
-        for part in ("life", "clock", "rhythm", "continuity", "calendar", "days", "last_chat"):
+        for part in ("life", "rhythm", "continuity", "calendar", "last_chat"):
             self.assertTrue(gates[part], f"{part} 被 enable_gap 连坐")
         self.assertFalse(gates["empty"])
 
     def test_empty_only_when_everything_off(self):
-        # part 名 → resolve_context_gates 的开关参数名
         param_of = {
             "gap": "enable_gap",
             "life": "enable_life",
-            "clock": "include_wall_clock",
             "rhythm": "rhythm_enable",
             "continuity": "continuity_inject",
             "calendar": "include_calendar",
-            "days": "include_first_seen",
             "last_chat": "include_last_chat",
         }
         gates = resolve_context_gates(**{p: False for p in param_of.values()})
         self.assertTrue(gates["empty"])
-        # 只打开任意一项，就不再是空块
         for part, param in param_of.items():
             kwargs = {p: False for p in param_of.values()}
             kwargs[param] = True
@@ -401,67 +387,40 @@ class TestContextGates(unittest.TestCase):
         self.assertEqual(set(gates), set(CONTEXT_PARTS) | {"empty"})
         self.assertEqual(
             set(CONTEXT_PARTS),
-            {"gap", "life", "clock", "rhythm", "continuity", "calendar", "days", "last_chat"},
+            {"gap", "life", "rhythm", "continuity", "calendar", "last_chat"},
         )
 
     def test_accepts_真值形态_配置值(self):
         """配置值可能是 None / 非 bool（旧配置手改），一律按真值判定。"""
         gates = resolve_context_gates(
-            enable_gap=None, enable_life=0, include_wall_clock="yes",
+            enable_gap=None, enable_life=0,
             rhythm_enable=1, continuity_inject=None, include_calendar="",
         )
         self.assertFalse(gates["gap"])
         self.assertFalse(gates["life"])
-        self.assertTrue(gates["clock"])
         self.assertTrue(gates["rhythm"])
         self.assertFalse(gates["continuity"])
         self.assertFalse(gates["calendar"])
 
 
 # ---------------------------------------------------------------------------
-# 5. 半衰期阶跃：已知缺陷的实测钉子
+# 5. 单一连续半衰期：严格单调递减，彻底消除 2 天边界反弹
 # ---------------------------------------------------------------------------
-class TestHalfLifeStepKnownIssue(unittest.TestCase):
-    """R8-C F5：2 天硬阶跃使衰减曲线非单调（修的时候同步改这些断言）。"""
+class TestHalfLifeMonotonicityFixed(unittest.TestCase):
+    def test_decay_is_strictly_monotonic_across_two_day_boundary(self):
+        peak = {"mood": -1.0}
+        before = abs(em.decay_time(peak, 1.999 * DAY, 6.0)["mood"])
+        at = abs(em.decay_time(peak, 2.0 * DAY, 6.0)["mood"])
+        after = abs(em.decay_time(peak, 2.001 * DAY, 6.0)["mood"])
+        self.assertGreaterEqual(before, at)
+        self.assertGreaterEqual(at, after)
 
-    LIVE_KWARGS = {"base_hours": 8.0, "absent_tier_days": 2.0, "absent_hours": 48.0}
-
-    def _half(self, elapsed_days):
-        return em.resolve_half_life_hours(
-            elapsed_days * DAY,
-            self.LIVE_KWARGS["base_hours"],
-            self.LIVE_KWARGS["absent_tier_days"],
-            self.LIVE_KWARGS["absent_hours"],
-        )
-
-    def test_legacy_contract_unchanged(self):
-        self.assertEqual(self._half(1.0), 8.0)
-        self.assertEqual(self._half(3.0), 48.0)
+    def test_long_absence_reunion_is_reachable(self):
+        """即使情绪已自然衰减至 0，多日重逢指令仍可直接由沉默分档触发。"""
+        st = em.decay_time({"mood": -1.0}, 7 * DAY, 6.0)
+        self.assertTrue(em.reunion_directive(st, "long_absence"))
         self.assertEqual(
-            em.resolve_half_life_hours(3 * DAY, 8.0, 2.0, 2.0), 8.0
-        )
-        self.assertEqual(em.resolve_half_life_hours(10 * DAY, 0.0, 2.0, 48.0), 0.0)
-        self.assertEqual(em.resolve_half_life_hours("nan", 8.0, 2.0, 48.0), 8.0)
-        self.assertEqual(em.resolve_half_life_hours(-100, 8.0, 2.0, 48.0), 8.0)
-
-    def test_step_causes_non_monotone_decay(self):
-        """实测：1.999d 强度 0.0157，跨过 2d 跳到 0.5000（时间越久反而越强）。"""
-        peak = {"emotion": "sulky", "intensity": 1.0}
-        before = em.decay_time_raw(peak, 1.999 * DAY, self._half(1.999))
-        after = em.decay_time_raw(peak, 2.0 * DAY, self._half(2.0))
-        self.assertLess(before["intensity"], after["intensity"])
-        self.assertAlmostEqual(before["intensity"], 0.0157, places=4)
-        self.assertAlmostEqual(after["intensity"], 0.5, places=4)
-
-    def test_long_absence_is_unreachable(self):
-        """≥7 天时残值 0.0884 < NEUTRAL_FLOOR(0.15) → long_absence 文案永不注入。"""
-        peak = {"emotion": "sulky", "intensity": 1.0}
-        st = em.decay_time_raw(peak, 7 * DAY, self._half(7.0))
-        self.assertLess(st["intensity"], em.NEUTRAL_FLOOR)
-        self.assertEqual(em.reunion_directive(st, "long_absence"), "")
-        # 反思：这不是 reunion_directive 的 bug 而是衰减档位与地板的算术冲突
-        self.assertEqual(
-            em.reunion_directive({"emotion": "sulky", "intensity": 0.2}, "long_absence"),
+            em.reunion_directive({"mood": -0.3}, "long_absence"),
             em._REUNION_SULKY_TEXT,
         )
 

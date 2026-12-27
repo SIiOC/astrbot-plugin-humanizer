@@ -74,11 +74,11 @@ class TestTrimmedFeatures(unittest.TestCase):
             d = json.load(f)
         self.assertEqual(
             sorted(d.keys()),
-            ["emotion", "growth", "humanize", "persona", "proactive", "style", "time", "typing"],
-            "配置分组应为 8 组（新增默认关闭的 growth）",
+            ["emotion", "humanize", "persona", "proactive", "style", "time", "typing"],
+            "配置分组应为 7 组（成长档案已移除）",
         )
         total = sum(len(v.get("items") or {}) for v in d.values())
-        self.assertEqual(total, 141, f"配置键应为 141（新增 3 个输入状态键），实际 {total}")
+        self.assertEqual(total, 109, f"精简后配置键应为 109，实际 {total}")
         hum = d["humanize"]["items"]
         self.assertEqual(set(hum), {"enabled", "remove_emoji", "min_length", "debug"})
         pro = d["proactive"]["items"]
@@ -106,7 +106,7 @@ class TestTrimmedFeatures(unittest.TestCase):
             if getattr(target, "id", "") == "ROUTE_SPECS":
                 routes = ast.literal_eval(node.value)
         self.assertIsNotNone(routes, "web_api.py 缺少 ROUTE_SPECS")
-        self.assertEqual(len(routes), 23, f"路由表应为 23 条，实际 {len(routes)}")
+        self.assertEqual(len(routes), 20, f"路由表应为 20 条，实际 {len(routes)}")
         attrs = {r[1] for r in routes}
         self.assertNotIn("set_rewrite_model", attrs, "改写模型端点应已移除")
 
@@ -138,12 +138,10 @@ class TestP0Fixes(unittest.TestCase):
         self.assertIsNotNone(gate_lineno, "humanize_response 缺 enabled 开关判断")
         self.assertLess(mark_lineno, gate_lineno, "标记必须早于 enabled 判断")
 
-    def test_wall_clock_follows_host(self):
-        """P0④：墙钟行必须检测宿主 datetime_system_prompt 后自动跳过。"""
+    def test_wall_clock_removed_from_time_context(self):
+        """当前墙钟时间已由宿主核心提供，插件不再重复注入墙钟行。"""
         fn = _find_func(self.tree, "_time_context_block")
-        self.assertIn("_framework_injects_datetime", ast.unparse(fn))
-        helper = _find_func(self.tree, "_framework_injects_datetime")
-        self.assertIn("datetime_system_prompt", ast.unparse(helper))
+        self.assertNotIn("include_wall_clock", ast.unparse(fn))
 
 
 if __name__ == "__main__":

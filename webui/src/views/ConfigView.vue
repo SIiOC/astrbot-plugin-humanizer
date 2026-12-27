@@ -4,21 +4,37 @@
       <n-alert v-if="loadError" type="error" :bordered="false" class="mb-4">
         配置读取失败：{{ loadError }}。当前显示为空表单，请检查后端日志或重载插件后再试（已禁用保存，避免用不完整表单覆盖配置）。
       </n-alert>
-      <n-input
-        v-model:value="search"
-        clearable
-        placeholder="搜索配置项：标签 / 键名 / 说明"
-        class="cfg-search"
-      />
-      <!-- v4.8.0：简单/专家视图——简单视图按域只露关键旋钮，专家视图给全量 -->
-      <div class="cfg-viewbar">
-        <span class="cfg-viewhint">
-          {{ simpleView ? '简单视图：只显示每个分组的常用旋钮；搜索始终覆盖全部配置项' : '专家视图：显示全部配置项' }}
+      <div class="cfg-toolbar">
+        <n-input
+          v-model:value="search"
+          clearable
+          placeholder="跨全部分组搜索：标签 / 键名 / 说明"
+          class="cfg-search"
+        />
+        <div class="cfg-viewbar">
+          <span class="cfg-viewhint">
+            {{ simpleView ? '简单视图：每组常用项' : '专家视图：全部配置项' }}
+          </span>
+          <n-switch v-model:value="simpleView" size="small">
+            <template #checked>简单</template>
+            <template #unchecked>专家</template>
+          </n-switch>
+        </div>
+      </div>
+      <div v-if="search.trim()" class="search-summary">
+        <span class="search-summary-text">
+          跨分组共找到 <b>{{ totalSearchMatches }}</b> 项匹配
         </span>
-        <n-switch v-model:value="simpleView" size="small">
-          <template #checked>简单</template>
-          <template #unchecked>专家</template>
-        </n-switch>
+        <button
+          v-for="hit in searchGroupHits"
+          :key="hit.name"
+          type="button"
+          class="search-jump"
+          :class="{ active: activeTab === hit.name }"
+          @click="activeTab = hit.name"
+        >
+          {{ hit.label }} ({{ hit.count }})
+        </button>
       </div>
       <n-alert v-if="pendingImport" type="info" :bordered="false" class="import-preview">
         <div class="import-title">
@@ -65,7 +81,7 @@
                 v-for="(meta, key) in visibleItems(gname)"
                 :key="key"
                 class="cfg-item"
-                :class="{ wide: meta.kind === 'textarea' }"
+                :class="{ wide: meta.kind === 'textarea' || meta.kind === 'tags' }"
               >
                 <div class="cfg-item-head">
                   <span class="cfg-label">{{ meta.label || key }}</span>
@@ -100,11 +116,16 @@
                   />
                   <n-select
                     v-else-if="meta.kind === 'select'"
-                    v-model:value="draft[gname][key]"
+                    :value="draft[gname][key] || null"
                     :options="selOpts(gname, key)"
-                    clearable
+                    :clearable="meta.clearable !== false"
                     filterable
                     placeholder="默认 / 自动"
+                    @update:value="(v: any) => (draft[gname][key] = v == null ? '' : String(v))"
+                  />
+                  <n-dynamic-tags
+                    v-else-if="meta.kind === 'tags'"
+                    v-model:value="draft[gname][key]"
                   />
                   <n-input
                     v-else-if="meta.kind === 'textarea'"
@@ -152,12 +173,13 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from 'vue'
-import { useRoute } from 'vue-router'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { onBeforeRouteLeave, useRoute } from 'vue-router'
 import {
   NAlert,
   NButton,
   NCard,
+  NDynamicTags,
   NInput,
   NInputNumber,
   NSelect,
@@ -167,12 +189,14 @@ import {
   NTabs,
   NTag,
   NTooltip,
+  useDialog,
   useMessage,
 } from 'naive-ui'
 import { Icon } from '@iconify/vue'
 import { useBridge } from '@/composables/useBridge'
 
 const { apiGet, apiPost } = useBridge()
+const dialog = useDialog()
 const message = useMessage()
 const route = useRoute()
 // v4.1.8：支持 /config?group=humanize 深链，从总览卡片直达对应分组
@@ -192,22 +216,18 @@ const GROUP_LABELS: Record<string, string> = {
   style: '表达 · 说话风格与语料',
   humanize: '表达 · 润色去痕',
   time: '感知 · 时间与节奏',
-  emotion: '感知 · 情绪惯性',
+  emotion: '感知 · 情绪温度',
   proactive: '主动 · 聊天与追问',
-  // v4.3.1：与 schema 组名对齐（分段发送 v4.2.0 起停用）
   typing: '发送 · 延迟与防护',
-  growth: '成长档案 · 私聊元数据',
 }
 const GROUP_HINTS: Record<string, string> = {
   persona: '一个旋钮同时决定时间/情绪/主动三域；选「自定义」才完全按细分开关工作',
   style: '风格档案、语料检索与真人感规则注入',
-  humanize: '本地规则清理 AI 写作痕迹（不调用 LLM）；规则质检开关也在本组',
-  time: '时间感知档位、间隙/节奏/历法/生活状态',
-  emotion: '跨消息的轻微情绪状态与时间衰减',
+  humanize: '本地规则清理 AI 写作痕迹（不调用 LLM）；规则质检开关在「说话风格与语料」分组',
+  time: '时间感知档位、间隙/节奏/历法/生活状态（墙钟由宿主提供）',
+  emotion: '单轴连续情绪温度（热聊/安抚升温、主动未回降温）与跨天冷落弧线',
   proactive: '主动聊天预设、话题选择与轻追问',
-  // v4.3.1：与 schema hint 对齐（整条发送，split_* 仅保留兼容）
-  typing: '打字延迟、QQ 输入状态、消息防抖与发送纪律（整条发送）',
-  growth: '仅私聊按会话与宿主角色隔离；仅保存消息元数据，不保存消息正文；不会按天数自动晋级。日志损坏时只读且不写回。',
+  typing: '极简补足式打字延迟、QQ 输入状态、消息防抖与发送纪律',
 }
 
 // 枚举型配置（schema 带 options）的人类可读标签；未列出的值原样显示。
@@ -217,10 +237,20 @@ const OPTION_LABELS: Record<string, string> = {
   simple: '简化',
   standard: '标准',
   full: '完整',
+  light: '轻柔',
+  balanced: '均衡（默认）',
+  expressive: '明显',
   reserved: '克制',
   clingy: '黏人',
   natural: '自然',
   work: '工作',
+  mixed: '智能 / 混选（默认）',
+  coarse: '粗略分档',
+  precise: '精确到分钟',
+  history: '聊天延续',
+  life: '生活近况',
+  preset: '预置话题池',
+  free: '自由发挥',
 }
 function optLabel(v: string): string {
   return OPTION_LABELS[v] || v
@@ -310,6 +340,10 @@ function validateImportValue(meta: any, value: unknown): string | null {
   }
   if (kind === 'text' || kind === 'textarea') {
     return typeof value === 'string' ? null : '需要字符串'
+  }
+  if (kind === 'tags') {
+    if (!Array.isArray(value)) return '需要列表'
+    return value.every((item) => typeof item === 'string') ? null : '列表项必须都是字符串'
   }
   return '不支持的类型'
 }
@@ -431,10 +465,9 @@ const SIMPLE_KEYS: Record<string, string[]> = {
   style: ['enabled', 'active_style', 'active_style_autofallback', 'enable_retrieval', 'rules_enable', 'qc_enable'],
   humanize: ['enabled', 'remove_emoji'],
   time: ['awareness_mode', 'enable_gap', 'gap_threshold_minutes', 'enable_life'],
-  emotion: ['emotion_mode', 'emotion_enable'],
+  emotion: ['emotion_enable', 'emotion_mode', 'emotion_cold_war'],
   proactive: ['proactive_preset', 'enable_proactive', 'proactive_quiet_hours', 'proactive_active_hours'],
-  typing: ['enable', 'delay_min', 'delay_max', 'split_enable'],
-  growth: ['enabled'],
+  typing: ['enable', 'delay_min', 'delay_max', 'debounce_enable', 'presence_enable'],
 }
 const SIMPLE_VIEW_KEY = 'humanizer-config-simple'
 const simpleView = ref(true)
@@ -486,6 +519,30 @@ function tabLabel(gname: string, label: string): string {
   return `${label} (${Object.keys(visibleItems(gname)).length})`
 }
 
+const searchGroupHits = computed(() => {
+  if (!search.value.trim()) return []
+  return Object.keys(groups.value)
+    .map((name) => ({
+      name,
+      label: groups.value[name]?.label || name,
+      count: Object.keys(visibleItems(name)).length,
+    }))
+    .filter((item) => item.count > 0)
+})
+const totalSearchMatches = computed(() =>
+  searchGroupHits.value.reduce((sum, item) => sum + item.count, 0),
+)
+
+// 空默认值也应渲染为多行文本框的配置键（白名单/话题池/提示词/日程等）
+const MULTILINE_KEYS = new Set([
+  'proactive_session_allowlist',
+  'proactive_topic_pool',
+  'proactive_prompt',
+  'schedule',
+  'emotion_soothe_words',
+  'calendar_sensitive_extra',
+])
+
 // 下拉控件候选项：load() 时后端动态枚举结果已映射进 items[key].options
 function selOpts(g: unknown, key: string | number) {
   const gg = groups.value[g as string]
@@ -524,18 +581,25 @@ async function load() {
         draft[g][key] = values[key]
         const kmeta = (gmeta.items && gmeta.items[key]) || {}
         // 渲染语义类型归一化：boolean → 开关、number → 数字框、
-        // 长文本 → textarea、其余文本 → 输入框；数组等复杂类型不渲染控件。
+        // 字符串列表（非 file 类型，如 command_prefixes）→ 标签组、
+        // 长文本/多行键 → textarea、其余文本 → 输入框。
         const t = typeof values[key]
+        const schemaType = String(kmeta.type || '').toLowerCase()
         let kind =
           t === 'boolean'
             ? 'switch'
             : t === 'number'
               ? 'number'
-              : t === 'string' && String(values[key]).length > 60
-                ? 'textarea'
-                : t === 'string'
-                  ? 'text'
-                  : 'skip' // 数组等复杂类型（如 custom_corpus_files）不做控件——防误改类型
+              : Array.isArray(values[key]) && schemaType === 'list'
+                ? 'tags'
+                : t === 'string' &&
+                    (schemaType === 'text' ||
+                      MULTILINE_KEYS.has(key) ||
+                      String(values[key]).length > 60)
+                  ? 'textarea'
+                  : t === 'string'
+                    ? 'text'
+                    : 'skip' // file 列表（如 custom_corpus_files）不做控件——防误改类型
         // 后端枚举到动态选项的键 → 下拉；schema 自带 options 的枚举键同样下拉。
         const opts: string[] = [...(dynOptions[`${g}/${key}`] || [])]
         const schemaOpts: string[] = Array.isArray(kmeta.options)
@@ -559,6 +623,7 @@ async function load() {
             hint: kmeta.hint || '',
             min: typeof kmeta.min === 'number' ? kmeta.min : undefined,
             max: typeof kmeta.max === 'number' ? kmeta.max : undefined,
+            clearable: kind === 'select' ? schemaOpts.length === 0 : undefined,
             options: kind === 'select' ? opts.map(o => ({ label: optLabel(o), value: o })) : [],
           }
         }
@@ -585,7 +650,15 @@ async function save() {
     // 必须深拷贝成普通对象再传给桥（否则报 "could not be cloned"）。
     const payload: Record<string, any> = {}
     for (const g of Object.keys(draft)) {
-      payload[g] = JSON.parse(JSON.stringify(draft[g]))
+      const cloned = JSON.parse(JSON.stringify(draft[g]))
+      const items = groups.value[g]?.items || {}
+      for (const [k, meta] of Object.entries(items)) {
+        const kind = (meta as any)?.kind
+        if ((kind === 'select' || kind === 'text' || kind === 'textarea') && cloned[k] == null) {
+          cloned[k] = ''
+        }
+      }
+      payload[g] = cloned
     }
     const res: any = await apiPost('config/save', payload)
     if (res && res.ok) {
@@ -611,7 +684,34 @@ async function save() {
   }
 }
 
-onMounted(load)
+function handleBeforeUnload(ev: BeforeUnloadEvent) {
+  if (!dirty.value) return
+  ev.preventDefault()
+  ev.returnValue = ''
+}
+
+onBeforeRouteLeave(() => {
+  if (!dirty.value) return true
+  return new Promise<boolean>((resolve) => {
+    dialog.warning({
+      title: '有未保存的配置修改',
+      content: `当前有 ${dirtyCount.value} 项修改尚未保存，离开页面将丢失这些修改。确定离开？`,
+      positiveText: '离开并放弃',
+      negativeText: '留在当前页',
+      onPositiveClick: () => resolve(true),
+      onNegativeClick: () => resolve(false),
+      onClose: () => resolve(false),
+    })
+  })
+})
+
+onMounted(() => {
+  window.addEventListener('beforeunload', handleBeforeUnload)
+  load()
+})
+onBeforeUnmount(() => {
+  window.removeEventListener('beforeunload', handleBeforeUnload)
+})
 </script>
 
 <style scoped>
@@ -730,19 +830,25 @@ onMounted(load)
   width: 160px !important;
 }
 
-/* v4.3.0：配置项搜索框 */
-.cfg-search {
-  max-width: 460px;
-  margin-bottom: 14px;
-}
-/* v4.8.0：简单/专家视图切换条 */
-.cfg-viewbar {
+/* v4.3.13：搜索 + 视图切换同排紧凑排布 */
+.cfg-toolbar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  margin: 0 0 14px;
-  padding: 8px 14px;
+  margin-bottom: 12px;
+}
+.cfg-search {
+  flex: 1 1 280px;
+  max-width: 460px;
+}
+/* v4.8.0：简单/专家视图切换条 */
+.cfg-viewbar {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 12px;
   border: 1px solid var(--hz-border);
   border-radius: 10px;
   background: var(--hz-card-2);
@@ -750,6 +856,35 @@ onMounted(load)
 .cfg-viewhint {
   font-size: 12.5px;
   color: var(--hz-text-2);
+}
+.search-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+  padding: 8px 12px;
+  border: 1px solid var(--hz-hairline);
+  border-radius: 10px;
+  background: var(--hz-card-2);
+  font-size: 12.5px;
+  color: var(--hz-text-2);
+}
+.search-jump {
+  padding: 3px 10px;
+  border-radius: 9999px;
+  border: 1px solid var(--hz-hairline);
+  background: var(--hz-card);
+  color: var(--hz-text-2);
+  font-size: 12px;
+  cursor: pointer;
+  transition: border-color 0.2s var(--hz-ease), color 0.2s var(--hz-ease), background 0.2s var(--hz-ease);
+}
+.search-jump:hover,
+.search-jump.active {
+  border-color: var(--hz-pink);
+  color: var(--hz-pink);
+  background: var(--hz-pink-soft);
 }
 .cfg-empty {
   margin-top: 12px;
@@ -785,19 +920,20 @@ onMounted(load)
   gap: 8px;
 }
 
-/* 吸底操作条：左侧状态、右侧操作 */
+/* 吸底操作条：适配日间/夜间双主题的悬浮条 */
 .actions {
   position: sticky;
-  bottom: 0;
+  bottom: 12px;
   margin-top: 20px;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 10px;
-  padding: 12px 0;
-  background: rgba(242, 233, 216, 0.86);
-  -webkit-backdrop-filter: blur(16px) saturate(140%);
-  backdrop-filter: blur(16px) saturate(140%);
-  border-top: 1px solid var(--hz-hairline);
+  padding: 12px 16px;
+  border-radius: 14px;
+  background: var(--hz-card);
+  border: 1px solid var(--hz-hairline-strong, var(--hz-hairline));
+  box-shadow: 0 8px 24px rgba(40, 28, 14, 0.14);
   z-index: 10;
 }
 .actions-spacer {

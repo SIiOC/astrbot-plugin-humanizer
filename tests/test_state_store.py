@@ -106,7 +106,6 @@ class TestStateStore(unittest.TestCase):
                 {
                     "version": 3,
                     "last_seen": {"umo": 100.0},
-                    "first_seen": {},
                     "user_seen": {},
                     "ai_seen": {},
                 },

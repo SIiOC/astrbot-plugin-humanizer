@@ -28,6 +28,7 @@ from typing import Any, Callable, Optional
 from humanizer_core.emotion import (
     DEFAULT_COLD_WAR_THRESHOLDS_DAYS,
     cold_war_stage,
+    cold_war_stage_rank,
     parse_thresholds_days,
 )
 from humanizer_core.proactive import (
@@ -92,12 +93,17 @@ class ProactiveState:
             cold_withdraw_detector if cold_withdraw_detector is not None else cold_war_stage
         )
 
-        # 公开的五个状态字典；调用方直接持有这些对象。
+        # 公开的状态字典；调用方直接持有这些对象。
         self.triggers: dict[str, float] = {}
         self.unanswered: dict[str, int] = {}
         self.last_user_ts: dict[str, float] = {}
         self.followups: dict[str, dict] = {}
         self.topic_used: dict[str, float] = {}
+        # v4.3.13（C-4）：持久化多连接 aiocqhttp 会话观测到的真实 self_id，
+        # 重启后未收到新消息前主动发送仍能精确路由，避免 ApiNotAvailable。
+        self.umo_self_ids: dict[str, str] = {}
+        # 跨天冷落弧线已触达的最高档位（与短周期 max_unanswered 解耦，用户回复即清零）
+        self.cold_war_sent_stage: dict[str, str] = {}
 
     # -- 依赖适配 ---------------------------------------------------------
     def _cfg_value(self, key: str, default: Any) -> Any:
@@ -203,6 +209,20 @@ class ProactiveState:
             self.topic_used.update(
                 {t: ts for t, ts in topic_used.items() if ts >= cutoff}
             )
+            raw_sids = data.get("umo_self_ids") if isinstance(data, dict) else None
+            if isinstance(raw_sids, dict):
+                for umo, sid in raw_sids.items():
+                    u = str(umo or "").strip()
+                    s = str(sid or "").strip()
+                    if u and s and s != "astrbot":
+                        self.umo_self_ids[u] = s
+            raw_cw = data.get("cold_war_sent_stage") if isinstance(data, dict) else None
+            if isinstance(raw_cw, dict):
+                for umo, stg in raw_cw.items():
+                    u = str(umo or "").strip()
+                    s = str(stg or "").strip()
+                    if u and cold_war_stage_rank(s) > 0:
+                        self.cold_war_sent_stage[u] = s
             self._log(
                 "info",
                 f"[Humanizer] 已恢复 {len(self.triggers)} 个会话的主动聊天状态",
@@ -213,24 +233,29 @@ class ProactiveState:
     def save(self) -> bool:
         """原子写入 v3 状态（tmp + os.replace）；成功返回 True。
 
-        结构与旧 `_save_proactive_state` 逐字一致（键名 v/triggers/unanswered/
-        last_user_ts/followups/topic_used）。失败静默记 debug。
+        结构兼容既有 v3 键名（v/triggers/unanswered/last_user_ts/followups/topic_used），
+        v4.3.13 附加 umo_self_ids 用于重启恢复多连接 self_id。失败静默记 debug。
         """
         path = self.state_file
         if path is None:
             return False
         try:
             tmp = path.with_suffix(".json.tmp")
+            payload = {
+                "v": 3,
+                "triggers": self.triggers,
+                "unanswered": self.unanswered,
+                "last_user_ts": self.last_user_ts,
+                "followups": self.followups,
+                "topic_used": self.topic_used,
+            }
+            if self.umo_self_ids:
+                payload["umo_self_ids"] = self.umo_self_ids
+            if self.cold_war_sent_stage:
+                payload["cold_war_sent_stage"] = self.cold_war_sent_stage
             tmp.write_text(
                 json.dumps(
-                    {
-                        "v": 3,
-                        "triggers": self.triggers,
-                        "unanswered": self.unanswered,
-                        "last_user_ts": self.last_user_ts,
-                        "followups": self.followups,
-                        "topic_used": self.topic_used,
-                    },
+                    payload,
                     ensure_ascii=False,
                     indent=2,
                 ),
@@ -277,6 +302,7 @@ class ProactiveState:
         """
         self.unanswered[umo] = 0
         self.last_user_ts[umo] = now
+        self.cold_war_sent_stage.pop(umo, None)
         # 用户回复 → 该会话待发追问链整体作废（追问只追"没回"）
         if umo in self.followups:
             self.followups.pop(umo, None)
@@ -361,6 +387,7 @@ class ProactiveState:
             self.unanswered.pop(umo, None)
             self.last_user_ts.pop(umo, None)
             self.followups.pop(umo, None)
+            self.cold_war_sent_stage.pop(umo, None)
         return stale
 
     def drop_session(self, umo: str) -> None:
@@ -369,6 +396,42 @@ class ProactiveState:
         self.unanswered.pop(umo, None)
         self.last_user_ts.pop(umo, None)
         self.followups.pop(umo, None)
+        self.cold_war_sent_stage.pop(umo, None)
+
+    def pending_cold_war_stage(self, umo: str, now: float | None = None) -> str:
+        """若跨过新的冷落天数档位（1/3/7/14 天）且尚未触达，返回新档位名，否则空串。
+
+        用于与短周期 ``proactive_max_unanswered`` 解耦：常规追问打满后停止密集打扰，
+        但每跨入新一档跨天冷落阈值仍允许触达 1 次，用户回复即重置。
+        """
+        if not self._emo_bool("emotion_enable", True):
+            return ""
+        if not self._emo_bool("emotion_cold_war", False):
+            return ""
+        last_ts = self.last_user_ts.get(umo)
+        if not last_ts:
+            return ""
+        cur_now = self._clock() if now is None else float(now)
+        try:
+            stage = self._cold_withdraw_detector(
+                last_ts,
+                cur_now,
+                self._emo_value("cold_war_thresholds_days", "1,3,7,14"),
+            )
+        except Exception:  # noqa: BLE001
+            return ""
+        if cold_war_stage_rank(stage) <= cold_war_stage_rank(
+            self.cold_war_sent_stage.get(umo, "")
+        ):
+            return ""
+        return stage
+
+    def mark_cold_war_stage_sent(self, umo: str, stage: str) -> None:
+        """记录已触达的冷落弧线档位（仅向更高档推进）。"""
+        if cold_war_stage_rank(stage) > cold_war_stage_rank(
+            self.cold_war_sent_stage.get(umo, "")
+        ):
+            self.cold_war_sent_stage[umo] = stage
 
     def drop_followup(self, umo: str) -> None:
         """只作废某会话的追问链（用户已回复/开关关闭等）。"""

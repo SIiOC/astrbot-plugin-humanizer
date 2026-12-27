@@ -53,37 +53,24 @@ class TestMarkAsTemp(unittest.TestCase):
 
 
 class TestEmotionTimeDecayWiring(unittest.TestCase):
-    def test_time_decay_before_message_decay(self):
-        """v4.0 Phase 6：顺序下沉纯函数 emotion.decay_and_soothe。
-
-        契约不回归：时间衰减（decay_time）必须先于逐条衰减（decay）。
-        """
+    def test_time_decay_before_soothe(self):
         tree = _parse_file(os.path.join("humanizer_core", "emotion.py"))
-        func = None
-        for n in ast.walk(tree):
-            if isinstance(n, ast.FunctionDef) and n.name == "decay_and_soothe":
-                func = n
-                break
-        self.assertIsNotNone(func, "emotion.py 缺 decay_and_soothe")
-        t_lineno = _call_lineno(func, "decay_time_raw")
-        m_lineno = _call_lineno(func, "decay_raw")
-        self.assertIsNotNone(t_lineno, "decay_and_soothe 缺时间衰减调用")
-        self.assertIsNotNone(m_lineno, "decay_and_soothe 缺逐条衰减调用")
-        self.assertLess(
-            t_lineno, m_lineno, "时间衰减必须先于逐条衰减（先随时间淡去、再随聊天消散）"
+        func = next(
+            (n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "advance_on_user_message"),
+            None,
         )
+        self.assertIsNotNone(func, "emotion.py 缺 advance_on_user_message")
+        t_lineno = _call_lineno(func, "decay_time")
+        s_lineno = _call_lineno(func, "hit_soothe")
+        self.assertIsNotNone(t_lineno, "advance_on_user_message 缺时间衰减调用")
+        self.assertIsNotNone(s_lineno, "advance_on_user_message 缺安抚判定调用")
+        self.assertLess(t_lineno, s_lineno, "时间衰减必须先于安抚判定")
 
     def test_baseline_comparison_not_decayed_old(self):
         func = _find_func(_parse(), "_track_activity")
         src = ast.dump(func)
-        self.assertIn(
-            "baseline", src, "写回比较基线必须是内存原状态 baseline"
-        )
-        self.assertIn(
-            'emotion_time_half_life_hours',
-            src,
-            "时间半衰期必须可配置",
-        )
+        self.assertIn("baseline", src, "写回比较基线必须是内存原状态 baseline")
+        self.assertIn("advance_on_user_message", src)
 
 
 class TestReunionWiring(unittest.TestCase):
@@ -92,19 +79,17 @@ class TestReunionWiring(unittest.TestCase):
         src = ast.dump(func)
         self.assertIn("reunion_directive", src, "必须优先尝试重逢组合指令")
         self.assertIn(
-            "emotion_reunion_inject", src, "重逢指令必须有配置开关"
-        )
-        self.assertIn(
             "continuity_label", src, "重逢档位必须与连续性分档同源"
         )
 
 
 class TestTimeContextBlockWiring(unittest.TestCase):
-    def test_block_passes_new_lines(self):
+    def test_block_passes_calendar_line_without_wall_clock_or_days(self):
         func = _find_func(_parse(), "_time_context_block")
         src = ast.dump(func)
         self.assertIn("calendar_line", src, "必须组装历法行")
-        self.assertIn("days_line", src, "必须组装相识天数行")
+        self.assertNotIn("include_wall_clock", src, "墙钟播报已移除")
+        self.assertNotIn("include_first_seen", src, "相识天数已移除")
 
     def test_helper_calendar_line_cached(self):
         func = _find_func(_parse(), "_calendar_line_cached")
@@ -112,26 +97,6 @@ class TestTimeContextBlockWiring(unittest.TestCase):
         self.assertIn("build_calendar_line", src)
         self.assertIn("DEFAULT_SENSITIVE_KEYWORDS", src, "敏感词表必须内置+可追加")
         self.assertIn("include_calendar", src, "必须有 include_calendar 开关")
-
-    def test_helper_days_line_for(self):
-        func = _find_func(_parse(), "_days_line_for")
-        src = ast.dump(func)
-        self.assertIn("include_first_seen", src, "相识天数默认必须可关")
-
-
-class TestFirstSeenPersistence(unittest.TestCase):
-    def test_init_loads_first_seen(self):
-        func = _find_func(_parse(), "_init_time_stores")
-        src = ast.dump(func)
-        self.assertIn("load_first_seen", src, "启动必须加载 first_seen")
-
-    def test_both_flush_paths_prune_first_seen(self):
-        for name in ("_time_flush_loop", "_flush_time_state"):
-            func = _find_func(_parse(), name)
-            src = ast.dump(func)
-            self.assertIn(
-                "_first_seen", src, f"{name} 落盘必须带 first_seen（同步收缩）"
-            )
 
 
 class TestPureModuleContracts(unittest.TestCase):
@@ -143,15 +108,8 @@ class TestPureModuleContracts(unittest.TestCase):
         )
         args = [a.arg for a in func.args.args]
         self.assertIn("calendar_line", args)
-        self.assertIn("days_line", args)
-
-    def test_time_state_store_has_load_first_seen(self):
-        tree = _parse_file(os.path.join("humanizer_core", "state.py"))
-        names = {
-            n.name for n in ast.walk(tree)
-            if isinstance(n, ast.FunctionDef)
-        }
-        self.assertIn("load_first_seen", names)
+        self.assertNotIn("include_wall_clock", args)
+        self.assertNotIn("days_line", args)
 
 
 if __name__ == "__main__":
@@ -185,21 +143,3 @@ class TestAuditTimeoutWiring(unittest.TestCase):
         self.assertIn("invoke_llm", src, "提炼 llm_generate 必须经带超时的 invoke_llm")
         self.assertIn("extract_timeout", src, "超时必须可配置")
         self.assertIn("120", src, "非法/非正超时必须回 120（v3.7.0 事故同型防护）")
-
-
-class TestSplitFailureGuardWiring(unittest.TestCase):
-    """2026-09-07 审查修复（P3）：分段 send 逐段防护 + 失败回填。"""
-
-    def test_split_send_has_per_bubble_guard(self):
-        func = _find_func(_parse(), "_split_send_bubbles")
-        src = ast.dump(func)
-        self.assertIn("failed_at", src, "必须记录首个失败段下标")
-        # 回填必须发生在清链之后（回填=对 result.chain 再赋值）
-        assigns = [
-            n.lineno
-            for n in ast.walk(func)
-            if isinstance(n, ast.Assign)
-            and isinstance(n.targets[0], ast.Attribute)
-            and n.targets[0].attr == "chain"
-        ]
-        self.assertGreaterEqual(len(assigns), 2, "清链后必须有回填赋值路径")

@@ -228,19 +228,13 @@
         "description": "注入对话间隙感知",
         "type": "bool",
         "default": true,
-        "hint": "注入「当前时间 + 距上次交流」；关闭后不再注入时间/间隙/双向间隔行。生活状态由「启用生活状态注入」(enable_life) 独立控制。"
+        "hint": "注入「距上次交流」间隙提示；关闭后不再注入间隙行。当前墙钟时间已由宿主核心提供，生活状态由「启用生活状态注入」(enable_life) 独立控制。"
       },
       "gap_threshold_minutes": {
         "description": "间隙注入阈值（分钟）",
         "type": "int",
         "default": 30,
         "hint": "间隔小于该分钟数视为连续对话，不注入间隙（precise 粒度不受限）。"
-      },
-      "include_wall_clock": {
-        "description": "注入当前时间",
-        "type": "bool",
-        "default": true,
-        "hint": "注入块是否包含「当前时间」行（日期 + 星期 + 时分）。关闭后只注入间隙与生活状态。"
       },
       "gap_granularity": {
         "description": "间隙文案粒度",
@@ -278,30 +272,6 @@
         "default": 0.667,
         "hint": "间隔 ≥ 沉默触发时长 × 此比例 视为冷场（默认 0.667 即 2/3：45 分钟触发时 30 分钟以上算冷场，主动消息触发点天然落在冷场段末尾）。0~1 之间；需大于热聊分界比例，否则取两者均值兜底。"
       },
-      "rhythm_delay_hot_min": {
-        "description": "热聊快回下限（秒）",
-        "type": "float",
-        "default": 1.5,
-        "hint": "热聊档目标总延迟落在快回窗口内（另加快打耗时），覆盖式生效、忽略打字组的「目标下限」，仍受「目标上限」约束。\n自然耗时（防抖+检索+模型处理）已超过窗口时补足为零——重链路下快回由链路速度决定。"
-      },
-      "rhythm_delay_hot_max": {
-        "description": "热聊快回上限（秒）",
-        "type": "float",
-        "default": 4.0,
-        "hint": "热聊快回窗口上限，与下限组成随机区间。若 lower>upper 自动互换。"
-      },
-      "rhythm_delay_cold_min": {
-        "description": "冷场目标抬升下限（秒）",
-        "type": "float",
-        "default": 10.0,
-        "hint": "冷场档把目标总延迟抬升「隔了一会儿才看到消息」的随机量（默认 10~25 秒），模拟重新拿起手机。\n自然耗时已超过抬升后的目标时补足为零，不会把总响应推得更长。"
-      },
-      "rhythm_delay_cold_max": {
-        "description": "冷场目标抬升上限（秒）",
-        "type": "float",
-        "default": 25.0,
-        "hint": "冷场目标抬升窗口上限，与下限组成随机区间。抬升后仍受打字组「目标上限」与总上限约束。"
-      },
       "continuity_inject": {
         "description": "时间流逝连续性感知",
         "type": "bool",
@@ -325,12 +295,6 @@
         "type": "string",
         "default": "",
         "hint": "追加自定义敏感日关键词（逗号分隔）：命中当日节日/节气名时按敏感日处理。内置表已含清明/中元节/寒衣节/国家公祭日/九一八/七七事变/防灾减灾日，无需重复填写。"
-      },
-      "include_first_seen": {
-        "description": "相识天数感知",
-        "type": "bool",
-        "default": false,
-        "hint": "在时间上下文中注入「这是你们认识的第 N 天」（v3.7.0）。首见时间随会话自动记录；升级前的存量会话以最后活跃时间回填（偏保守）。\n默认关闭：偶尔提一句有纪念感，每轮都注入则容易显得刻意。"
       },
       "include_last_chat": {
         "description": "双向间隔感知",
@@ -403,111 +367,50 @@
           "standard",
           "full"
         ],
-        "hint": "custom=按下面各细分开关（默认）；simple=只保留间隙+生活状态；standard=+节奏/连续性/历法；full=+双向间隔/相识天数。档位只覆盖读取，不改写已保存配置。"
+        "hint": "custom=按下面各细分开关（默认）；simple=只保留间隙+生活状态；standard=+节奏/连续性/历法；full=+双向间隔。档位只覆盖读取，不改写已保存配置。"
       }
     }
   },
   "emotion": {
-    "description": "感知 · 情绪惯性",
+    "description": "感知 · 情绪温度",
     "type": "object",
-    "hint": "跨消息维持轻微情绪状态：未获回应时语气转淡，获得积极回应时转向愉悦，强度随对话逐条衰减至平静。愉悦/平静默认生效；生气档需打开「主动聊天」的「未回复小情绪」开关。",
+    "hint": "单轴连续情绪温度（-1~+1）：热聊/安抚升温、主动未回降温，按单一连续半衰期自然回归平静；跨天冷落弧线独立按沉默天数查表触发。",
     "obvious_hint": false,
     "items": {
       "emotion_enable": {
-        "description": "情绪惯性引擎",
+        "description": "情绪温度引擎",
         "type": "bool",
         "default": true,
-        "hint": "总开关。开启后愉悦/平静两档默认生效；生气档另需开启「主动聊天 → 未回复小情绪」（默认关）。\n⚠️ 只影响语气，不影响回复内容与频率。"
+        "hint": "总开关。开启后按对话热聊与安抚自然波动；主动未回降温需同时开启「主动聊天 → 未回复小情绪」。只影响语气，不影响回复频率。"
       },
-      "emotion_decay": {
-        "description": "逐条衰减系数",
-        "type": "float",
-        "default": 0.6,
-        "hint": "用户每发一条消息，当前情绪强度乘以此系数（0~1）；衰减到阈值以下自动回到平静。调小则情绪消得更快。"
-      },
-      "emotion_soothe_words": {
-        "description": "安抚/积极词池",
+      "emotion_mode": {
+        "description": "情绪强度档位",
         "type": "string",
-        "default": "哈哈，笑死，谢谢，感谢，抱抱，摸摸，喜欢你，爱你，辛苦了，辛苦啦，对不起，抱歉，别生气，乖，最棒，厉害",
-        "hint": "用户消息命中任一词（逗号分隔，中英文逗号均可）时，情绪转向愉悦档。留空使用内置默认词池。\n⚠️ 命中量级由「安抚词力度」控制（默认约一条热聊消息的效果）；情绪基调以对话热度为主导。"
-      },
-      "emotion_soothe_boost": {
-        "description": "安抚词力度",
-        "type": "float",
-        "default": 0.2,
-        "hint": "安抚/积极词命中时向愉悦的一次性增量（0~1）。默认 0.2 ≈ 一条热聊消息的\n漂移量——关键词是加分项，情绪基调由对话热度（热聊/冷场漂移）主导。\n仍最后执行：冷场中的一句好话依然能转向愉悦。\n设 0 关闭安抚词效果（命中也不再转方向）。"
-      },
-      "emotion_heat_drift_enable": {
-        "description": "情绪×对话热度耦合",
-        "type": "bool",
-        "default": true,
-        "hint": "开启后对话热度直接参与情绪推进：热聊（连续快节奏往来）每条消息向愉悦漂移，话题冷掉（间隔拉长）向平淡/小情绪漂移——不再只依赖安抚词池。\n⚠️ 首条消息的「冷场档」视为初见而非冷落，不产生负面漂移。"
-      },
-      "emotion_hot_drift": {
-        "description": "热聊漂移量",
-        "type": "float",
-        "default": 0.2,
-        "hint": "热聊档每条用户消息向愉悦漂移的强度增量（0~1）。单条即超过注入阈值（热聊第一条回复就带轻快劲）；与逐条衰减平衡后的稳定强度约为此值÷(1−衰减系数)，如本值 0.2、衰减系数默认 0.6 时稳态约 0.50——持续热聊是情绪的主导来源。设 0 关闭热聊方向。"
-      },
-      "emotion_cold_drift": {
-        "description": "冷场漂移量",
-        "type": "float",
-        "default": 0.1,
-        "hint": "冷场档每条用户消息向小情绪漂移的强度增量（0~1）；第二条起可见（语气略淡档），稳态约 0.25。刻意比热聊方向慢——负面情绪建得比正面慢。设 0 关闭该方向。\n⚠️ 与冷落降温弧线互补：弧线管按天的沉默，这里管分钟级的聊天节奏。"
-      },
-      "emotion_intensity_cap": {
-        "description": "情绪强度上限",
-        "type": "float",
-        "default": 1.0,
-        "hint": "情绪强度的封顶值（0~1）。调低可让情绪表达整体更克制。"
-      },
-      "emotion_time_half_life_hours": {
-        "description": "时间半衰期（小时）",
-        "type": "float",
-        "default": 8.0,
-        "hint": "情绪随真实时间流逝的衰减速度（v3.7.0）：每隔该时长强度减半，衰减到阈值以下回到平静。例如 8 小时=睡一觉情绪基本消散、隔三天回来不带旧情绪。\n0=关闭时间衰减（情绪只随聊天逐条消散，隔多久都原样保留）。"
-      },
-      "emotion_reunion_inject": {
-        "description": "重逢情绪指令",
-        "type": "bool",
-        "default": true,
-        "hint": "隔了好几天/久别重逢的第一轮，把情绪指令换成「淡了但温度还在」的重逢版（v3.7.0）：之前的小情绪早已过去，更像老朋友重新联系——不翻旧账、也不过度热情。"
-      },
-      "emotion_absent_tier_days": {
-        "description": "久别分档阈值（天）",
-        "type": "float",
-        "default": 2.0,
-        "hint": "恢复曲线分档（v3.8.0）：对方缺席达到该天数后，情绪强度改按下方「久别半衰期」慢速衰减——久别的想念/小情绪余温残得更久，配合重逢文案。0 或留空回落默认 2 天。"
-      },
-      "emotion_absent_half_life_hours": {
-        "description": "久别半衰期（小时）",
-        "type": "float",
-        "default": 48.0,
-        "hint": "久别（超过分档阈值天数）时情绪时间衰减的半衰期（v3.8.0），默认 48 小时：两天缺席强度约减半、一周约剩八分之一，淡但不清零。不得低于常规半衰期（低于则按常规值执行）。"
+        "default": "balanced",
+        "options": [
+          "light",
+          "balanced",
+          "expressive"
+        ],
+        "hint": "light=轻柔（4h 半衰期、幅度轻）；balanced=均衡（6h 半衰期，默认）；expressive=明显（10h 半衰期、波动更鲜明）。仅调情绪强度与消退节奏，不覆盖下方「跨天冷落弧线」开关。"
       },
       "emotion_cold_war": {
-        "description": "冷落降温弧线（主动消息）",
+        "description": "跨天冷落弧线（主动消息）",
         "type": "bool",
         "default": false,
-        "hint": "对方持续不回时，主动消息的语气随沉默时长递进：想念→试探→失望→抽离（v3.8.0）。开启后按沉默时长顶替「未回复小情绪」（同源情绪只发一版）。弧线只收着、不归零——抽离档也留极轻量触点，不永久沉默。默认关。"
+        "hint": "对方持续沉默跨过天数阈值（默认 1/3/7/14 天）时，主动消息语气依次呈现「想念→试探→失望→抽离」。与短周期未回上限解耦：每跨入新一档仍允许触达 1 次，用户回复即重置。"
       },
       "cold_war_thresholds_days": {
         "description": "冷落分档阈值（天）",
         "type": "string",
         "default": "1,3,7,14",
-        "hint": "逗号分隔的升序天数，依次对应 想念/试探/失望/抽离 四档（v3.8.0，需开「冷落降温弧线」）。沉默不足第一档不注入弧线指令。非法或档位不足 2 个时回落默认 1,3,7,14。"
+        "hint": "逗号分隔的升序天数，依次对应 想念/试探/失望/抽离 四档（需开启跨天冷落弧线）。非法或不足 2 档时回落默认 1,3,7,14。"
       },
-      "emotion_mode": {
-        "description": "情绪机制档位",
+      "emotion_soothe_words": {
+        "description": "安抚/积极词池",
         "type": "string",
-        "default": "custom",
-        "options": [
-          "custom",
-          "simple",
-          "standard",
-          "full"
-        ],
-        "hint": "custom=按细分开关（默认）；simple=只留基础情绪+时间衰减；standard=+热度耦合/安抚；full=+重逢/冷落弧线。"
+        "default": "哈哈，笑死，谢谢，感谢，抱抱，摸摸，喜欢你，爱你，辛苦了，辛苦啦，对不起，抱歉，别生气，乖，最棒，厉害",
+        "hint": "用户消息命中任一词（中英文逗号分隔）时情绪自然回暖升温；留空使用内置默认词池。"
       }
     }
   },
@@ -599,6 +502,13 @@
         "description": "话题来源模式",
         "type": "string",
         "default": "mixed",
+        "options": [
+          "mixed",
+          "history",
+          "life",
+          "preset",
+          "free"
+        ],
         "hint": "主动消息开口的「由头」从哪来（v3.9.0）：history=顺着最近没聊完的事；life=从「此刻正在做的事」里长出来；preset=预置话题池；mixed=按权重在可用来源里混选；free=不用由头（旧版行为，全凭人设发挥）。素材缺失的来源自动跳过。"
       },
       "proactive_topic_weights": {
@@ -690,14 +600,14 @@
   "typing": {
     "description": "发送 · 延迟与防护",
     "type": "object",
-    "hint": "消息发送行为：拟人打字延迟（补足式，与节奏联动）、QQ 输入状态（仅私聊 aiocqhttp）、消息防抖（合并连续消息）与发送纪律（防同一条回复双发）。v4.2.0 起所有回复整条发送，split_* 键仅保留兼容。",
+    "hint": "消息发送行为：极简补足式打字延迟（3 参数）、QQ 输入状态（仅私聊 aiocqhttp）、消息防抖（合并连续消息）与发送纪律（防双发）。",
     "obvious_hint": true,
     "items": {
       "enable": {
         "description": "启用打字延迟",
         "type": "bool",
         "default": true,
-        "hint": "关闭后不再做总延迟补足（回复在链路处理完成后立即发出）。"
+        "hint": "关闭后不再做总延迟补足（回复在链路处理完成后立即发出）。自然耗时已超过目标时自动零补足。"
       },
       "presence_enable": {
         "description": "QQ 输入状态（对方正在输入…）",
@@ -718,28 +628,22 @@
         "hint": "保护上限：异常情况下（如回复被拦截、模型超时）指示器最多持续这么久就自动停止。"
       },
       "delay_min": {
-        "description": "目标总延迟下限（秒）",
+        "description": "最短目标延迟（秒）",
         "type": "float",
-        "default": 0.0,
-        "hint": "0=不设下限（自然分布）。设置后目标总延迟至少这么久，如 5。\n总延迟 = 防抖等待+检索+模型处理的自然耗时 + 补足延迟；自然耗时已超过目标时补足为零，不会额外等待。"
+        "default": 1.5,
+        "hint": "0=不设下限。设置后目标总延迟至少这么久（自然耗时已达标则零补足，不额外拖慢）。"
       },
       "delay_max": {
-        "description": "目标总延迟上限（软，秒）",
+        "description": "最长目标延迟（秒）",
         "type": "float",
-        "default": 0.0,
-        "hint": "0=不设上限（自然分布）。设置后目标总延迟至多这么久，如 15。\n与下方「目标总延迟硬上限」配合：本项是软目标，超出部分仍受硬上限截断。"
+        "default": 12.0,
+        "hint": "0=不设上限。设置后目标总延迟至多这么久（默认 12 秒，热聊会自动打 0.6 折，深夜 1.25 倍）。"
       },
       "suppress_text_after_voice": {
         "description": "语音模式纯语音",
         "type": "bool",
         "default": true,
         "hint": "本轮已通过消息工具发送过语音时，丢弃文字正文，避免语音后再跟一条同样的文字（v3.4.4）。"
-      },
-      "total_delay_cap": {
-        "description": "目标总延迟硬上限（秒）",
-        "type": "float",
-        "default": 90.0,
-        "hint": "目标总延迟的保护上限，超过即截断。建议 60~120；过小会削平长尾（真人偶尔也回得慢）。\n自然耗时本身超过上限时不额外等待。与上方「目标总延迟上限（软）」的区别：\n软上限决定「想等多久」，硬上限决定「最多等多久」。"
       },
       "dedupe_rewrite": {
         "description": "复读拦截",
@@ -752,60 +656,6 @@
         "type": "float",
         "default": 0.82,
         "hint": "0~1。待发文本与本轮已发文本归一化后的相似度达到该值即拦截。实测 0.82 可拦一字之差改写，正常补充内容（<0.6）不受影响。仅复读拦截开启时生效。"
-      },
-      "split_enable": {
-        "description": "分段发送（多气泡，v4.2.0 起已停用）",
-        "type": "bool",
-        "default": false,
-        "hint": "v4.2.0 起已停用，仅保留兼容；所有回复整条发送。开启本项不再驱动任何拆分行为，下方 split_* 参数同样仅保留兼容。"
-      },
-      "split_threshold": {
-        "description": "拆分长度阈值（字）",
-        "type": "int",
-        "default": 40,
-        "hint": "v4.2.0 起已停用，仅保留兼容；所有回复整条发送。原用途：全文不超过该字数不拆。"
-      },
-      "split_max_segments": {
-        "description": "最多拆成几条",
-        "type": "int",
-        "default": 3,
-        "hint": "v4.2.0 起已停用，仅保留兼容；所有回复整条发送。原用途：段数上限（2~5），超出部分并入最后一条。"
-      },
-      "split_min_part": {
-        "description": "短段合并阈值（字）",
-        "type": "int",
-        "default": 8,
-        "hint": "v4.2.0 起已停用，仅保留兼容；所有回复整条发送。原用途：短于该字数的段落并入上一条。"
-      },
-      "split_gap_min": {
-        "description": "段间间隔下限（秒）",
-        "type": "float",
-        "default": 0.5,
-        "hint": "v4.2.0 起已停用，仅保留兼容；所有回复整条发送。原用途：分段发送时相邻两条消息之间的随机间隔下限。"
-      },
-      "split_gap_max": {
-        "description": "段间间隔上限（秒）",
-        "type": "float",
-        "default": 3.0,
-        "hint": "v4.2.0 起已停用，仅保留兼容；所有回复整条发送。原用途：随机间隔上限，与下限组成区间；下限>上限自动互换。"
-      },
-      "split_gap_long_prob": {
-        "description": "长间隔触发概率",
-        "type": "float",
-        "default": 0.2,
-        "hint": "v4.2.0 起已停用，仅保留兼容；所有回复整条发送。原用途：每个段间隔以此概率使用长间隔区间（0~1，0 为关闭）。"
-      },
-      "split_gap_long_min": {
-        "description": "长间隔下限（秒）",
-        "type": "float",
-        "default": 4.0,
-        "hint": "v4.2.0 起已停用，仅保留兼容；所有回复整条发送。原用途：长间隔区间的下限。"
-      },
-      "split_gap_long_max": {
-        "description": "长间隔上限（秒）",
-        "type": "float",
-        "default": 8.0,
-        "hint": "v4.2.0 起已停用，仅保留兼容；所有回复整条发送。原用途：长间隔区间的上限。"
       },
       "debounce_time": {
         "description": "固定防抖时间（秒）",
@@ -901,58 +751,6 @@
         "type": "bool",
         "default": false,
         "hint": "开启后输出发送纪律注入的日志。\n⚠️ 副作用：日志可能包含对话内容。"
-      }
-    }
-  },
-  "growth": {
-    "description": "成长档案",
-    "type": "object",
-    "hint": "只在私聊记录会话级成长状态；每个会话与宿主角色彼此隔离。只保存消息元数据，不保存消息正文；不会按天数自动晋级。日志损坏时仅只读，不会写回。",
-    "obvious_hint": true,
-    "items": {
-      "enabled": {
-        "description": "启用成长档案",
-        "type": "bool",
-        "default": false,
-        "hint": "默认关闭；仅私聊生效，按会话及宿主角色隔离。"
-      },
-      "identity_budget": {
-        "description": "身份摘要预算",
-        "type": "int",
-        "default": 600,
-        "min": 100,
-        "max": 900,
-        "hint": "为后续身份摘要预留的字数预算（100-900）。当前仅记录消息元数据，不保存消息正文。"
-      },
-      "situation_budget": {
-        "description": "情境摘要预算",
-        "type": "int",
-        "default": 260,
-        "min": 80,
-        "max": 400,
-        "hint": "为后续情境摘要预留的字数预算（80-400）。当前阶段固定为观察积累，不会按天数自动晋级。"
-      },
-      "tick_minutes": {
-        "description": "成长检查间隔（分钟）",
-        "type": "int",
-        "default": 5,
-        "min": 1,
-        "max": 60,
-        "hint": "成长状态检查间隔（1-60 分钟）；仅私聊生效。"
-      },
-      "max_events": {
-        "description": "事件记录上限",
-        "type": "int",
-        "default": 20000,
-        "min": 100,
-        "max": 150000,
-        "hint": "每个会话最多保留的元数据事件数（100-150000）。达到上限后只读展示，不写入更多事件；上限已按存储字节护栏预留余量。"
-      },
-      "debug": {
-        "description": "成长调试日志",
-        "type": "bool",
-        "default": false,
-        "hint": "开启后输出成长状态诊断；日志损坏时仅只读，不会写回，也不记录消息正文。"
       }
     }
   }

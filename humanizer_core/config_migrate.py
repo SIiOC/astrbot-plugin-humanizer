@@ -159,7 +159,7 @@ _GROUP_MERGE_OR = [
     ("life", "debug", "time", "debug"),
 ]
 
-# v4.3.2（P3）：已经下线功能对应的死键——迁移（含兜底搬运）不得写入；
+# v4.3.2（P3）+ v4.3.13：已经下线功能对应的死键——迁移（含兜底搬运）不得写入；
 # 历史残留也在迁移收尾时清掉，否则宿主下次加载仍会把它们当 schema 外键剥离。
 _DEAD_KEYS = {
     "humanize": (
@@ -178,12 +178,59 @@ _DEAD_KEYS = {
         "commitments_extract_timeout",
         "commitments_debug",
     ),
+    "time": (
+        "include_wall_clock",
+        "include_first_seen",
+        "rhythm_delay_hot_min",
+        "rhythm_delay_hot_max",
+        "rhythm_delay_cold_min",
+        "rhythm_delay_cold_max",
+    ),
+    "emotion": (
+        "emotion_decay",
+        "emotion_soothe_boost",
+        "emotion_heat_drift_enable",
+        "emotion_hot_drift",
+        "emotion_cold_drift",
+        "emotion_intensity_cap",
+        "emotion_time_half_life_hours",
+        "emotion_reunion_inject",
+        "emotion_absent_tier_days",
+        "emotion_absent_half_life_hours",
+    ),
+    "typing": (
+        "total_delay_cap",
+        "split_enable",
+        "split_threshold",
+        "split_max_segments",
+        "split_min_part",
+        "split_gap_min",
+        "split_gap_max",
+        "split_gap_long_prob",
+        "split_gap_long_min",
+        "split_gap_long_max",
+    ),
+}
+
+# 已下线的顶层配置分组（仅清理配置字典，绝不删除磁盘数据文件）
+_DEAD_TOP_GROUPS = ("growth",)
+
+# v4.3.13：旧 emotion_mode 档位值迁移为三档强度值
+_EMOTION_MODE_MIGRATION = {
+    "custom": "balanced",
+    "standard": "balanced",
+    "simple": "light",
+    "full": "expressive",
 }
 
 
 def _strip_dead_keys(config: dict) -> bool:
-    """v4.3.2（P3）：清理已下线功能的死键；返回是否发生变更。"""
+    """v4.3.2（P3）+ v4.3.13：清理已下线功能的死键与废弃顶层分组；返回是否发生变更。"""
     changed = False
+    for group in _DEAD_TOP_GROUPS:
+        if group in config:
+            config.pop(group, None)
+            changed = True
     for group, keys in _DEAD_KEYS.items():
         bucket = config.get(group)
         if not isinstance(bucket, dict):
@@ -192,6 +239,29 @@ def _strip_dead_keys(config: dict) -> bool:
             if key in bucket:
                 bucket.pop(key, None)
                 changed = True
+    return changed
+
+
+def migrate_simplified_schema(config: dict) -> bool:
+    """v4.3.13：迁移精简后的配置枚举值并清理已下线分组/死键。
+
+    - ``emotion.emotion_mode`` 旧值（``custom``/``standard`` → ``balanced``，
+      ``simple`` → ``light``，``full`` → ``expressive``）自动归位，避免 WebUI
+      保存配置时触发枚举 400 校验错误；
+    - 移除已下线的 ``growth`` 顶层分组及 32 个已删除细分键（只改配置 dict，
+      不触碰磁盘历史数据）。
+    """
+    if not isinstance(config, dict):
+        return False
+    changed = False
+    emo = config.get("emotion")
+    if isinstance(emo, dict) and "emotion_mode" in emo:
+        raw_mode = emo.get("emotion_mode")
+        mapped = _EMOTION_MODE_MIGRATION.get(str(raw_mode or "").strip())
+        if mapped and mapped != raw_mode:
+            emo["emotion_mode"] = mapped
+            changed = True
+    changed |= _strip_dead_keys(config)
     return changed
 
 # 迁移完成后应消失的源组
@@ -350,4 +420,5 @@ def merge_legacy_raw(config: dict, raw: dict) -> bool:
     changed = migrate_flat_to_groups(config)
     changed |= migrate_proactive_key_names(config)
     changed |= migrate_group_merges(config)
+    changed |= migrate_simplified_schema(config)
     return bool(injected or changed)

@@ -614,9 +614,11 @@ def _func_src(name: str) -> str:
 
 
 class TestWiringContracts:
-    def test_w1_four_hooks_use_stop_for(self):
+    def test_w1_delay_hook_stops_via_finally_stop_for(self):
+        """_typing_delay_before_send 统一在 finally 中 stop_for(umo)，覆盖全部早退与异常分支。"""
         src = _func_src("_typing_delay_before_send")
-        assert src.count("self._typing_presence.stop_for(") == 4
+        assert "finally:" in src
+        assert src.count("self._typing_presence.stop_for(") >= 1
         assert "self._typing_presence.stop()" not in src
         assert 'getattr(event, "unified_msg_origin", "")' in src
 
@@ -629,7 +631,7 @@ class TestWiringContracts:
         # 无条件 stop() 仅保留给 terminate（契约③）
         assert _MAIN_SRC.count("self._typing_presence.stop()") == 1
         assert "self._typing_presence.stop()" in _func_src("terminate")
-        assert _MAIN_SRC.count("self._typing_presence.stop_for(") >= 6
+        assert _MAIN_SRC.count("self._typing_presence.stop_for(") >= 3
 
     def test_a3_emotion_getter_injected(self):
         src = _func_src("__init__")

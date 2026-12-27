@@ -1,4 +1,29 @@
-﻿# v4.3.12（2026-12-21 · 修复：AstrBot v4.30+ 主动管线、成长域人设解析与 aiocqhttp 路由）
+﻿# v4.3.13（2026-12-27 · 功能精简重构、内置真人口语重构与控制台升级）
+
+## 变更
+- **移除低效/重叠功能**：
+  - 移除「成长档案（`growth`）」整域（含 `growth_*` 模块、适配器、Web 成长页与 3 条只读路由）；不删除用户磁盘历史文件，并自动清理配置字典残留。
+  - 移除时间上下文中的墙钟播报（`include_wall_clock`，当前时间已由宿主核心提供）与相识天数（`include_first_seen` / `_first_seen`）。
+  - 彻底清理已停用的 9 个 `split_*` 分段旧键、`total_delay_cap` 与 4 个 `rhythm_delay_*` 键。
+- **单轴情绪温度引擎与无状态冷落弧线重构**：
+  - `humanizer_core/emotion.py` 重构为单一有符号连续值 `mood ∈ [-1.0, +1.0]` 与单一连续半衰期衰减，彻底消除旧分档半衰期在 2 天边界的反常反弹；普通对话间隔不再扣分，仅热聊/安抚升温与主动未回降温。
+  - 配置项由 15 键精简为 5 键（`emotion_enable`、`emotion_mode` 三档 `light`/`balanced`/`expressive`、`emotion_cold_war`、`cold_war_thresholds_days`、`emotion_soothe_words`），且强度档位不再劫持 `emotion_cold_war` 开关。
+  - 跨天冷落弧线与短周期 `proactive_max_unanswered` 解耦，每跨入新阈值档位仍允许触达 1 次，用户回复即重置；主动消息与仪表盘统一应用只读半衰期衰减。
+- **极简补足式打字延迟与防抖对齐**：
+  - `humanizer_core/typing.py` 收敛为一步公式 `(起手 + 字数耗时) × 抖动 × 热度 × 深夜`，裁剪至 `[delay_min, delay_max]` 后与自然耗时做补足式扣减。
+  - 防抖记录末条消息到达时刻（撤回末条时同步回滚），避免合并等待吞噬延迟窗口；`_typing_delay_before_send` 统一在 `finally` 中停止本会话 QQ 输入状态，杜绝早退挂死。
+- **内置语料与默认风格彻底重构**：
+  - `corpora/base.jsonl` 从 3.03 MB（20,758 行混杂剧本腔/残句）重构为 **520 条（24.7 KB，缩减 99.2%）** 公开开源（CPED + MIT LCCC）人工精筛的真实人类单句，去职场词、去翻译腔与脏标点。
+  - 同步刷新 `styles/默认风格.json`，清除古早网络梗。
+- **Web 控制台与迁移加固**：
+  - 控制台精简为 7 页 20 路由，升级配色与交互，必填枚举下拉禁用误清空，修复概览引导步 3 对默认 `emotion_mode="balanced"` 的误判。
+  - 新增 `migrate_simplified_schema()` 自动迁移旧 `emotion_mode`（`custom`/`standard` → `balanced`、`simple` → `light`、`full` → `expressive`）并清理废弃配置键；加固数值/时间戳 `bool`/`NaN` 防御。
+- 规模收敛：配置 **7 组 109 键** / 命令 **15 条** / Web 路由 **20 条** / 控制台 **7 页** / 注入管线 **7 级**。
+
+## 验证
+- 新增 `tests/test_v4313_batch{1,2,3}_fixes.py` 与 `tests/test_v4313_audit_fixes.py`，全量 pytest（1788 passed）与 `tools/release.py --dry-run` 门禁通过。
+
+# v4.3.12（2026-12-21 · 修复：AstrBot v4.30+ 主动管线、成长域人设解析与 aiocqhttp 路由）
 
 ## 变更
 - **主动聊天 Agent Pipeline 适配 AstrBot v4.30+ 原生运行时**：

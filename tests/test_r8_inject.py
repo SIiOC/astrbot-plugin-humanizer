@@ -63,13 +63,13 @@ class TestPlacementAndOrder(unittest.TestCase):
     def test_placement_partition_matches_declaration(self):
         groups = placement_groups()
         self.assertEqual(
-            groups["system"], ("growth", "discipline", "style"),
-            "system 落点必须是 3 项且按执行顺序",
+            groups["system"], ("discipline", "style"),
+            "system 落点必须是 2 项且按执行顺序（成长档案已移除）",
         )
         self.assertEqual(
             groups["extra_tail"],
-            ("time", "growth_state", "emotion", "lang", "examples"),
-            "extra_tail 落点必须是 5 项且按执行顺序",
+            ("time", "emotion", "lang", "examples"),
+            "extra_tail 落点必须是 4 项且按执行顺序",
         )
         self.assertEqual(
             groups["extra_tail_or_system"], ("rules",),
@@ -89,7 +89,7 @@ class TestPlacementAndOrder(unittest.TestCase):
         self.assertEqual(INJECTOR_NAMES, tuple(spec.name for spec in order_injectors(INJECTORS)))
         self.assertEqual(
             INJECTOR_NAMES,
-            ("growth", "time", "growth_state", "discipline", "emotion",
+            ("time", "discipline", "emotion",
              "rules", "lang", "style", "examples"),
         )
 
@@ -118,7 +118,6 @@ class TestDependencies(unittest.TestCase):
 
     def test_declared_dependencies(self):
         self.assertEqual(INJECTOR_BY_NAME["examples"].depends_on, ("style",))
-        self.assertEqual(INJECTOR_BY_NAME["growth_state"].depends_on, ("growth",))
 
     def test_dependencies_run_earlier(self):
         position = {name: index for index, name in enumerate(INJECTOR_NAMES)}

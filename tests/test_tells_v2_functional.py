@@ -269,7 +269,7 @@ class TestEventStreamDashboardFunctional(unittest.TestCase):
         h._p_int = lambda key, default: default
         h._time = lambda key, default: default
         h._prev_seen = {"umo-1": __import__("time").time() - 600}
-        h._emotions = {"umo-1": {"emotion": "appy", "intensity": 0.5, "ts": 1}}
+        h._emotions = {"umo-1": {"emotion": "appy", "intensity": 0.5, "ts": __import__("time").time() - 60}}
         h._next_trigger_ts = {"umo-1": __import__("time").time() + 3600}
         h._push_event = types.MethodType(_main.HumanizerPlugin._push_event, h)
         h._bump = types.MethodType(_main.HumanizerPlugin._bump_stats, h)
@@ -312,7 +312,7 @@ class TestEventStreamDashboardFunctional(unittest.TestCase):
         d = h._dash()
         self.assertIn("rhythm", d)
         self.assertIn("mode", d["rhythm"])
-        self.assertEqual(d["emotions"][0]["emotion"], "appy")
+        self.assertEqual(d["emotions"][0]["emotion"], "happy")
         self.assertIsNotNone(d["next_proactive"])
         self.assertEqual(len(d["events"]), 1)
         self.assertEqual(d["events"][0]["msg"], "你好")

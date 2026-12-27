@@ -74,8 +74,8 @@ _META_COMMENTARY = [
 # 5. Business Jargon（商业行话替换表）
 # ---------------------------------------------------------------------------
 _JARGON_MAP = [
-    (r"\bnavigate (?:the )?(challenges?|complexity)\b", "handle \1"),
-    (r"\bunpack (analysis|the)\b", "explain \1"),
+    (r"\bnavigate (?:the )?(challenges?|complexity)\b", r"handle \1"),
+    (r"\bunpack (analysis|the)\b", r"explain \1"),
     (r"\blean into\b", "embrace"),
     (r"\blandscape\b", "situation"),
     (r"\bgame[- ]changer\b", "important change"),

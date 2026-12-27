@@ -377,7 +377,8 @@ def test_main_wiring_and_schema_keys():
     # after_message_sent + 流式补停均改为会话匹配 stop_for。
     assert "self._typing_presence.stop()" in source
     assert source.count("self._typing_presence.stop()") == 1
-    assert source.count("self._typing_presence.stop_for(") >= 6
+    # 延迟钩子统一 finally 收口 + after_message_sent + 流式补停共 3 处 stop_for
+    assert source.count("self._typing_presence.stop_for(") >= 3
     assert "from humanizer_core.typing_presence import TypingPresence" in source
     presence_source = (
         _ROOT / "humanizer_core" / "typing_presence.py"

@@ -32,7 +32,7 @@ class TestProfileComposition(unittest.TestCase):
 
     def test_reserved_composes_simple_and_reserved(self):
         self.assertEqual(profile_mode("reserved", "time"), "simple")
-        self.assertEqual(profile_mode("reserved", "emotion"), "simple")
+        self.assertEqual(profile_mode("reserved", "emotion"), "light")
         self.assertEqual(profile_mode("reserved", "proactive"), "reserved")
         self.assertFalse(profile_value("reserved", "time", "rhythm_enable"))
         self.assertFalse(profile_value("reserved", "emotion", "emotion_cold_war"))
@@ -42,7 +42,7 @@ class TestProfileComposition(unittest.TestCase):
 
     def test_natural_uses_standard_modes(self):
         self.assertEqual(profile_mode("natural", "time"), "standard")
-        self.assertFalse(profile_value("natural", "time", "include_first_seen"))
+        self.assertFalse(profile_value("natural", "time", "include_last_chat"))
         # standard 主动表为空 → 无覆盖，回落细分开关
         self.assertIsNone(profile_value("natural", "proactive", "proactive_followup_enable"))
 
@@ -159,8 +159,8 @@ class TestInjectPipeline(unittest.TestCase):
         self.assertEqual(priorities, sorted(priorities), "优先级必须递增")
         self.assertEqual(
             self.names,
-            ("growth", "time", "growth_state", "discipline", "emotion", "rules", "lang", "style", "examples"),
-            "注入顺序必须保持既有语义",
+            ("time", "discipline", "emotion", "rules", "lang", "style", "examples"),
+            "注入顺序必须保持既有语义（成长档案已移除）",
         )
 
     def test_each_spec_has_handler_and_record_key(self):
@@ -266,7 +266,7 @@ class TestConfigSimpleView(unittest.TestCase):
         for token in (
             "persona: ['preset']",
             "time: ['awareness_mode'",
-            "emotion: ['emotion_mode'",
+            "emotion: ['emotion_enable', 'emotion_mode'",
             "proactive: ['proactive_preset'",
             "typing: ['enable', 'delay_min'",
         ):
@@ -299,26 +299,26 @@ class TestTaskNav(unittest.TestCase):
 
     def test_route_groups(self):
         for token in (
-            "title: '总览', icon: 'lucide:layout-dashboard', tone: 'pink', group: '像个人'",
-            "group: '像个人'",
-            "group: '别被识破'",
-            "group: '主动找人'",
-            "group: '调校排障'",
+            "title: '总览', icon: 'lucide:layout-dashboard', tone: 'pink', group: '核心'",
+            "group: '核心'",
+            "group: '规则'",
+            "group: '主动'",
+            "group: '系统'",
         ):
             self.assertIn(token, self.router)
-        self.assertEqual(self.router.count("group:"), 8, "8 个页面都应归属任务组")
+        self.assertEqual(self.router.count("group:"), 7, "7 个页面都应归属任务组（成长档案已移除）")
         self.assertIn("path: '/config'", self.router)
         self.assertIn("path: '/stats'", self.router)
 
     def test_app_renders_grouped_nav(self):
-        self.assertIn("const NAV_GROUPS = ['像个人', '别被识破', '主动找人', '调校排障']", self.app)
+        self.assertIn("const NAV_GROUPS = ['核心', '规则', '主动', '系统']", self.app)
         self.assertIn("const navGroups = NAV_GROUPS.map", self.app)
         self.assertIn('class="nav-group-label"', self.app)
         self.assertIn("v-for=\"group in navGroups\"", self.app)
 
     def test_verify_expects_grouped_order(self):
         self.assertIn(
-            'expect = ["总览", "语料与风格", "成长档案", "记录回看", "真人感规则", "主动聊天", "配置", "统计"]',
+            'expect = ["总览", "语料与风格", "记录回看", "真人感规则", "主动聊天", "配置", "统计"]',
             self.verify,
         )
 

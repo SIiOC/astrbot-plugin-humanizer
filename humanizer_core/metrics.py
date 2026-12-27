@@ -19,8 +19,6 @@ from humanizer_core.privacy import mask_pii
 # 注入器记录键（控制台 breakdown 与注入管线共用）
 INJECT_KEYS: tuple[str, ...] = (
     "turns",
-    "growth",
-    "growth_state",
     "time",
     "discipline",
     "emotion",

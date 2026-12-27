@@ -55,27 +55,6 @@ def build_fixtures(persona: str = "custom") -> dict:
             "items": items_meta,
         }
     now = 1759000000
-    growth_scope = "a" * 64
-    growth_diary = {
-        "window_days": 7,
-        "tz_offset_minutes": -480,
-        "event_count": 18,
-        "active_days": 5,
-        "streak_days": 2,
-        "days": [
-            {"date": f"2026-10-{day:02d}", "user_turns": user, "bot_turns": bot,
-             "proactive_turns": pro, "user_chars": user * 12, "bot_chars": bot * 20,
-             "first_at": now - 86400 * (30 - day), "last_at": now - 86400 * (30 - day) + 3600}
-            for day, user, bot, pro in (
-                (24, 2, 2, 0), (25, 0, 0, 0), (26, 1, 1, 1), (27, 3, 3, 1),
-                (28, 0, 0, 0), (29, 2, 2, 0), (30, 1, 1, 0),
-            )
-        ],
-        "totals": {"user_turns": 9, "bot_turns": 9, "proactive_turns": 2,
-                   "user_chars": 108, "bot_chars": 180},
-        "active_hours": [0, 1, 0, 2, 0, 0, 0, 0, 3, 2, 0, 0,
-                         1, 0, 0, 2, 0, 0, 3, 1, 0, 0, 1, 0],
-    }
     # v4.8.1：--persona 让冒烟覆盖「人格已选中」的真实状态（提示条/总览 chip/主动开关）
     if "persona" in config and "preset" in config["persona"]:
         config["persona"]["preset"] = persona
@@ -87,11 +66,11 @@ def build_fixtures(persona: str = "custom") -> dict:
         "work": "工作",
     }
     profile_modes = {
-        "custom": ("custom", "custom", "custom"),
-        "reserved": ("simple", "simple", "reserved"),
-        "natural": ("standard", "standard", "standard"),
-        "clingy": ("full", "full", "clingy"),
-        "work": ("simple", "simple", "reserved"),
+        "custom": ("custom", "balanced", "custom"),
+        "reserved": ("simple", "light", "reserved"),
+        "natural": ("standard", "balanced", "standard"),
+        "clingy": ("full", "expressive", "clingy"),
+        "work": ("simple", "light", "reserved"),
     }
     modes = profile_modes.get(persona, profile_modes["custom"])
     return {
@@ -119,12 +98,12 @@ def build_fixtures(persona: str = "custom") -> dict:
             "ok": True,
             "rhythm": {"mode": "warm", "score": 55.5},
             "emotions": [
-                {"umo": "qq:FriendMessage:123456", "emotion": "appy", "intensity": 0.6, "ts": now}
+                {"umo": "qq:FriendMessage:123456", "emotion": "happy", "mood": 0.6, "intensity": 0.6, "ts": now}
             ],
             "next_proactive": now + 1800,
             "events": [
                 {"ts": now, "tag": "去痕", "msg": "规则清理命中 2 处"},
-                {"ts": now - 60, "tag": "分段", "msg": "回复拆分为 2 条消息发送"},
+                {"ts": now - 60, "tag": "打字", "msg": "补足延迟 2.4s"},
                 {"ts": now - 120, "tag": "主动", "msg": "主动消息已发送"},
             ],
             "cache": {
@@ -144,7 +123,7 @@ def build_fixtures(persona: str = "custom") -> dict:
                     {"name": "time", "label": "时间上下文", "priority": 10,
                      "placement": "extra_tail", "depends_on": [], "last_chars": 90},
                     {"name": "emotion", "label": "情绪惯性", "priority": 30,
-                     "placement": "system", "depends_on": [], "last_chars": 60},
+                     "placement": "extra_tail", "depends_on": [], "last_chars": 60},
                     {"name": "style", "label": "说话风格", "priority": 60,
                      "placement": "system", "depends_on": [], "last_chars": 220},
                 ],
@@ -191,15 +170,6 @@ def build_fixtures(persona: str = "custom") -> dict:
             ],
         },
         "sessions": {"ok": True, "sessions": [{"umo": "qq:FriendMessage:123456", "label": "QQ 好友 123456"}]},
-        "growth/state": {"ok": True, "state": {"enabled": True, "scope_id": "", "scopes": [
-            {"id": growth_scope, "event_count": 18, "last_event_ts": now}
-        ], "degraded": False}},
-        "growth/events": {"ok": True, "events": [
-            {"schema_version": 1, "event_id": "u1", "type": "user_turn", "at": now - 300, "text_length": 12},
-            {"schema_version": 1, "event_id": "b1", "type": "bot_turn", "at": now - 280, "text_length": 20, "source": "reply"},
-            {"schema_version": 1, "event_id": "b2", "type": "bot_turn", "at": now - 260, "text_length": 18, "source": "proactive"},
-        ]},
-        "growth/diary": {"ok": True, "diary": growth_diary},
         "models": {"ok": True, "models": []},
     }
 
@@ -360,7 +330,7 @@ def main() -> int:
             titles = [nav.nth(i).inner_text().strip() for i in range(nav.count())]
             pages.append(("nav", titles))
             # v4.8.0：导航按任务分组渲染，DOM 顺序为 像个人 → 别被识破 → 主动找人 → 调校排障
-            expect = ["总览", "语料与风格", "成长档案", "记录回看", "真人感规则", "主动聊天", "配置", "统计"]
+            expect = ["总览", "语料与风格", "记录回看", "真人感规则", "主动聊天", "配置", "统计"]
             if titles != expect:
                 errors.append(f"导航顺序/数量不符: {titles}")
 
@@ -395,22 +365,6 @@ def main() -> int:
                         f"{title}: 页面横向溢出 {overflow}px：{'；'.join(offenders)}"
                     )
                 pages.append((title, len(body)))
-                if title == "成长档案":
-                    scope_btn = page.locator(".scope-row").first
-                    if not scope_btn.count():
-                        errors.append("成长档案: mock 未提供可选会话")
-                    else:
-                        scope_btn.click()
-                        page.wait_for_timeout(600)
-                        growth_text = page.inner_text("body")
-                        if "成长日记（事实版）" not in growth_text:
-                            errors.append("成长档案: 选择会话后缺少成长日记")
-                        if "连续记录" not in growth_text:
-                            errors.append("成长档案: 成长日记缺少连续记录摘要")
-                        page.screenshot(
-                            path=os.path.join(args.shots, "3b-成长档案-日记.png"),
-                            full_page=True,
-                        )
                 if title == "配置":
                     page.get_by_text("感知 · 时间与节奏", exact=False).first.click()
                     page.wait_for_timeout(500)

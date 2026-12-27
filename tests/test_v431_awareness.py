@@ -302,12 +302,12 @@ class TestA1PruneArcAware(unittest.TestCase):
 
 class TestA2FullPresets(unittest.TestCase):
     def test_time_full_enables_promised_keys(self):
-        self.assertIs(preset_value(TIME_MODES, "full", "include_first_seen"), True)
         self.assertIs(preset_value(TIME_MODES, "full", "include_last_chat"), True)
 
     def test_emotion_full_enables_promised_keys(self):
-        self.assertIs(preset_value(EMOTION_MODES, "full", "emotion_reunion_inject"), True)
         self.assertIs(preset_value(EMOTION_MODES, "full", "emotion_cold_war"), True)
+        # 新强度档（light/balanced/expressive）仅调强度与半衰期，不劫持用户显式开关
+        self.assertIsNone(preset_value(EMOTION_MODES, "expressive", "emotion_cold_war"))
 
     def test_full_no_longer_equals_standard(self):
         self.assertNotEqual(TIME_MODES["full"], TIME_MODES["standard"])
@@ -316,16 +316,13 @@ class TestA2FullPresets(unittest.TestCase):
     def test_other_modes_unchanged(self):
         self.assertEqual(TIME_MODES["custom"], {})
         self.assertEqual(EMOTION_MODES["custom"], {})
-        self.assertIs(preset_value(TIME_MODES, "simple", "include_first_seen"), False)
+        self.assertIs(preset_value(TIME_MODES, "simple", "include_last_chat"), False)
         self.assertIs(preset_value(TIME_MODES, "standard", "include_last_chat"), False)
         self.assertIs(preset_value(EMOTION_MODES, "simple", "emotion_cold_war"), False)
         self.assertIs(preset_value(EMOTION_MODES, "standard", "emotion_cold_war"), False)
 
     def test_persona_clingy_composes_full(self):
-        """persona clingy=full 组合：修后行为符合 hint 承诺。"""
-        self.assertIs(profile_value("clingy", "time", "include_first_seen"), True)
         self.assertIs(profile_value("clingy", "time", "include_last_chat"), True)
-        self.assertIs(profile_value("clingy", "emotion", "emotion_reunion_inject"), True)
         self.assertIs(profile_value("clingy", "emotion", "emotion_cold_war"), True)
         self.assertIs(profile_value("clingy", "proactive", "proactive_followup_enable"), True)
 

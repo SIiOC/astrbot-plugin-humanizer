@@ -12,12 +12,15 @@
       </n-alert>
       <template v-else>
         <div class="stats-actions">
+          <n-button size="small" tertiary :loading="loading" @click="load">
+            刷新
+          </n-button>
           <n-button size="small" tertiary :loading="resetting" @click="confirmReset">
             重置计数
           </n-button>
         </div>
         <n-alert type="info" :bordered="false" class="hz-section hz-reveal stats-hint" style="animation-delay: 480ms">
-          统计自本版本起开始累计（v2.8）。历史数据不追溯；计数器持久化在插件数据目录 stats.json，重置后立即写盘。
+          计数器持久化在插件数据目录 stats.json，重置后立即写盘。慢思考模型自然耗时通常大于目标打字延迟，因此「打字延迟补零」占多数属于正常现象（不会额外拖慢回复）。
         </n-alert>
       </template>
     </template>
@@ -47,8 +50,11 @@ const stats = computed(() => [
   { label: '质检检查消息', value: String(statsData.value.qc_checked ?? 0), icon: 'lucide:clipboard-check', tone: 'teal', sub: '执行过质检的消息数' },
   { label: '分段发送（历史）', value: String(statsData.value.split_sent ?? 0), icon: 'lucide:split', tone: 'cyan', sub: 'v4.2.0 起停用，仅历史累计' },
   { label: '打字延迟生效', value: String(statsData.value.typing_delay_applied ?? 0), icon: 'lucide:keyboard', tone: 'green' },
+  { label: '打字延迟补零', value: String(statsData.value.typing_delay_skipped ?? 0), icon: 'lucide:clock', tone: 'cyan', sub: '目标延迟已被自然生成耗时覆盖' },
   { label: '防抖合并', value: String(statsData.value.debounce_merged ?? 0), icon: 'lucide:layers', tone: 'indigo' },
   { label: '质检命中规则', value: String(statsData.value.qc_rule_hits ?? 0), icon: 'lucide:scan-search', tone: 'violet', sub: '命中规则条数（一条消息可中多条）' },
+  { label: '主动质检拦截', value: String(statsData.value.proactive_greeting_rejected ?? 0), icon: 'lucide:hand', tone: 'amber', sub: '被自身问候质检拦下（非发送失败）' },
+  { label: '主动模型错误', value: String(statsData.value.proactive_model_error ?? 0), icon: 'lucide:power', tone: 'orange', sub: '模型返回 role=err 错误响应并已丢弃' },
   { label: '主动失败', value: String(statsData.value.proactive_failed ?? 0), icon: 'lucide:power', tone: 'orange', sub: '生成/发送被放弃的次数' },
   { label: '主动超时', value: String(statsData.value.proactive_timeout ?? 0), icon: 'lucide:clock', tone: 'teal', sub: '生成超时放弃的次数' },
 ])

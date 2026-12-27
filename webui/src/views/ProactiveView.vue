@@ -1,6 +1,20 @@
 <template>
   <n-spin :show="loading">
     <template v-if="!loading">
+      <div class="proactive-bar">
+        <span class="proactive-meta">
+          当前状态：<b>{{ enabled ? '已开启' : '未开启' }}</b> · 跟踪中 {{ rows.length }} 个会话
+        </span>
+        <div class="proactive-actions">
+          <n-button size="small" tertiary :loading="refreshing" @click="refresh">
+            刷新
+          </n-button>
+          <router-link to="/config?group=proactive" class="proactive-link">
+            <n-button size="small" type="primary" ghost>前往主动配置</n-button>
+          </router-link>
+        </div>
+      </div>
+
       <n-alert v-if="loadError" type="error" class="mb-4" :bordered="false">
         主动聊天状态读取失败：{{ loadError }}（下表可能为空，不代表没有跟踪会话）
       </n-alert>
@@ -42,11 +56,12 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import type { DataTableColumns } from 'naive-ui'
-import { NAlert, NCard, NDataTable, NEmpty, NSpin } from 'naive-ui'
+import { NAlert, NButton, NCard, NDataTable, NEmpty, NSpin } from 'naive-ui'
 import { useBridge } from '@/composables/useBridge'
 
 const { apiGet } = useBridge()
 const loading = ref(true)
+const refreshing = ref(false)
 const state = ref<any>({})
 const loadError = ref('')
 
@@ -93,7 +108,8 @@ const columns: DataTableColumns<any> = [
   { title: '用户静默', key: 'silence_hours', width: 90 },
 ]
 
-onMounted(async () => {
+async function load() {
+  loadError.value = ''
   try {
     const res: any = await apiGet('proactive')
     if (!res || !res.ok) throw new Error((res && res.error) || '状态读取失败')
@@ -104,10 +120,41 @@ onMounted(async () => {
   } finally {
     loading.value = false
   }
-})
+}
+
+async function refresh() {
+  refreshing.value = true
+  try {
+    await load()
+  } finally {
+    refreshing.value = false
+  }
+}
+
+onMounted(load)
 </script>
 
 <style scoped>
+.proactive-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 16px;
+}
+.proactive-meta {
+  font-size: 13px;
+  color: var(--hz-text-2);
+}
+.proactive-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.proactive-link {
+  text-decoration: none;
+}
 .mb-4 {
   margin-bottom: 20px;
 }

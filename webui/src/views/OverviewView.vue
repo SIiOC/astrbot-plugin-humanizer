@@ -4,25 +4,32 @@
       <n-alert v-if="loadError" type="error" :bordered="false" class="hz-section">
         控制台数据读取失败：{{ loadError }}（以下状态可能显示为空 / 为 0，不代表真实情况）
       </n-alert>
-      <!-- hero：白字大标题 + 灰副题 + 状态胶囊（背后极淡呼吸光） -->
+      <!-- hero：紧凑标题 + 刷新按钮 + 核心状态胶囊（去重） -->
       <section class="hero">
         <div class="hero-glow" aria-hidden="true"></div>
-        <h1 class="hero-title">好想成为人类啊</h1>
-        <p class="hero-sub">
-          人类风格注入 · AI 痕迹去除 · 主动续聊。日常使用在聊天窗口，这里查看与调整插件状态。
-        </p>
-        <div class="hero-chips hz-reveal" style="animation-delay: 120ms">
+        <div class="hero-top">
+          <div>
+            <h1 class="hero-title">好想成为人类啊</h1>
+            <p class="hero-sub">
+              人类风格注入 · AI 痕迹去除 · 主动续聊。日常使用在聊天窗口，这里查看与调整插件状态。
+            </p>
+          </div>
+          <n-button size="small" tertiary :loading="refreshing" @click="refresh">
+            刷新状态
+          </n-button>
+        </div>
+        <div class="hero-chips hz-reveal" style="animation-delay: 80ms">
           <span class="chip" :title="status.started_at ? `启动于 ${fmtTime(status.started_at)}` : '插件运行版本'">
             <Icon icon="lucide:badge-check" style="font-size: 14px" />
-            运行版本：{{ status.version || '未知' }}
+            v{{ status.version || '未知' }}
           </span>
-          <span class="chip">
-            <Icon icon="lucide:badge-check" style="font-size: 14px" />
+          <router-link class="chip chip-link" to="/styles" title="点击管理风格档案">
+            <Icon icon="lucide:sparkles" style="font-size: 14px" />
             当前风格：{{ status.active_style || '未启用' }}
-          </span>
-          <router-link class="chip chip-link" to="/config?group=persona" title="点击切换表达基调（克制/自然/黏人/工作）">
+          </router-link>
+          <router-link class="chip chip-link" to="/config?group=persona" title="点击查看表达基调配置">
             <Icon icon="lucide:users" style="font-size: 14px" />
-            表达基调：{{ status.profile_label || '自定义' }}
+            基调：{{ status.profile_label || '自定义' }}
           </router-link>
           <span
             v-if="status.active_style_invalid"
@@ -30,14 +37,6 @@
             :title="`配置项 active_style 为「${status.active_style_configured || '空'}」，但实际生效为「${status.active_style || '无'}」；可到配置页修正，或重新开启「风格留空时自动回退」`"
           >
             风格配置已失效
-          </span>
-          <span class="chip">
-            <Icon icon="lucide:message-circle" style="font-size: 14px" />
-            主动聊天：{{ status.proactive ? '开' : '关' }}
-          </span>
-          <span class="chip">
-            <Icon icon="lucide:sunrise" style="font-size: 14px" />
-            生活状态：{{ status.life_enabled ? '开' : '关' }}
           </span>
           <router-link class="chip chip-link" to="/config?group=time" title="点击调整时间感知档位">
             <Icon icon="lucide:clock" style="font-size: 14px" />
@@ -179,11 +178,11 @@
               <template v-if="latestEmotion">
                 <div class="viz-row">
                   <n-tag round type="primary">{{ emotionLabel }}</n-tag>
-                  <span class="viz-score">{{ Math.round((latestEmotion.intensity || 0) * 100) }}%</span>
+                  <span class="viz-score">{{ emotionScore }}</span>
                 </div>
                 <p class="viz-hint">
                   会话 {{ shortUmo(latestEmotion.umo) }} · {{ fmtTime(latestEmotion.ts) }} 记录 ·
-                  情绪强度随时间衰减；被冷落会蔫、被安抚会开心。
+                  单轴情绪温度随时间单调回归平静；热聊/安抚升温，主动未回降温。
                 </p>
               </template>
               <p v-else class="viz-hint">当前所有会话情绪平静。</p>
@@ -192,23 +191,8 @@
         </n-grid>
       </section>
 
-      <section class="hz-section hz-reveal" style="animation-delay: 420ms">
+      <section class="hz-section hz-reveal" style="animation-delay: 360ms">
         <n-grid :cols="2" responsive="screen" item-responsive :x-gap="16" :y-gap="16">
-          <n-grid-item span="2 s:2 m:1">
-            <n-card title="可用风格档案">
-              <n-space align="center">
-                <n-tag v-if="status.active_style" type="primary" round>
-                  {{ status.active_style }}
-                </n-tag>
-                <n-tag v-else size="small" round>未启用</n-tag>
-                <span class="dim">
-                  共 {{ (status.styles || []).length }} 个档案：{{
-                    (status.styles || []).join('、') || '（无）'
-                  }}
-                </span>
-              </n-space>
-            </n-card>
-          </n-grid-item>
           <n-grid-item span="2 s:2 m:1">
             <n-card title="实时事件流">
               <template v-if="events.length">
@@ -218,10 +202,10 @@
                   <span class="event-msg">{{ ev.msg }}</span>
                 </div>
               </template>
-              <p v-else class="viz-hint">暂无事件（插件运行后会自动记录去痕/主动/分段等行为）。</p>
+              <p v-else class="viz-hint">暂无事件（插件运行后会自动记录去痕/主动/防抖等行为）。</p>
             </n-card>
           </n-grid-item>
-          <n-grid-item span="2 s:2 m:2">
+          <n-grid-item span="2 s:2 m:1">
             <n-card title="最近清理明细">
               <template v-if="cleanup.length">
                 <div v-for="(row, i) in cleanup" :key="i" class="event-row">
@@ -264,6 +248,7 @@ const { apiGet, apiPost } = useBridge()
 const dialog = useDialog()
 const message = useMessage()
 const loading = ref(true)
+const refreshing = ref(false)
 const status = ref<any>({})
 const dash = ref<any>({})
 const corpus = ref<any>({})
@@ -298,17 +283,18 @@ const PERSONAS = [
 ]
 const currentProfile = computed(() => String(status.value.profile || 'custom'))
 
-// v4.8.0：首装向导不再写死文案——按语料/风格/人格的真实状态显示完成度
-const corpusUser = computed(() => Number(corpus.value.user) || 0)
-const corpusTotal = computed(() => Number(corpus.value.total) || 0)
+// v4.8.0 / v4.3.13（E-1）：按 /corpus 真实响应结构读取 user.pairs 与 effective.pairs
+const corpusUser = computed(() => Number(corpus.value.user?.pairs) || 0)
+const corpusTotal = computed(() => Number(corpus.value.effective?.pairs) || 0)
 const corpusLoaded = ref(false)
 const onboardingSteps = computed(() => {
   const styleName = String(status.value.active_style || '')
   const styleCount = (status.value.styles || []).length
   const styleEnabled = status.value.style_enabled !== false
-  const customized = ['profile', 'awareness_mode', 'emotion_mode', 'proactive_preset'].some(
-    k => String(status.value[k] || 'custom') !== 'custom',
-  )
+  const customized =
+    ['profile', 'awareness_mode', 'proactive_preset'].some(
+      k => String(status.value[k] || 'custom') !== 'custom',
+    ) || !['custom', 'balanced'].includes(String(status.value.emotion_mode || 'balanced'))
   return [
     {
       key: 'corpus',
@@ -434,6 +420,9 @@ const cards = computed(() => [
     label: '可用风格',
     value: String((status.value.styles || []).length),
     icon: 'lucide:library',
+    sub: (status.value.styles || []).length
+      ? (status.value.styles || []).slice(0, 4).join('、')
+      : '暂无档案',
     delay: 300,
     goto: '/styles',
   },
@@ -468,7 +457,19 @@ const events = computed(() => (dash.value.events || []).slice(0, 10))
 const latestEmotion = computed(() => (dash.value.emotions || [])[0] || null)
 const emotionLabel = computed(() => {
   const e = latestEmotion.value?.emotion
-  return e === 'appy' ? '开心 😊' : e === 'sulky' ? '有点蔫 😞' : '平静'
+  if (e === 'happy' || e === 'appy') return '心情不错 😊'
+  if (e === 'mild_sulky') return '略微低落 🙂'
+  if (e === 'sulky') return '有点委屈 😞'
+  return '平静'
+})
+const emotionScore = computed(() => {
+  const ev = latestEmotion.value
+  if (!ev) return '0%'
+  if (typeof ev.mood === 'number') {
+    const pct = Math.round(ev.mood * 100)
+    return pct > 0 ? `+${pct}%` : `${pct}%`
+  }
+  return `${Math.round((ev.intensity || 0) * 100)}%`
 })
 
 const MODE_LABELS: Record<string, string> = {
@@ -476,6 +477,9 @@ const MODE_LABELS: Record<string, string> = {
   simple: '简化',
   standard: '标准',
   full: '完整',
+  light: '轻柔',
+  balanced: '均衡',
+  expressive: '明显',
   reserved: '克制',
   clingy: '黏人',
 }
@@ -531,15 +535,32 @@ async function load() {
   }
 }
 
+async function refresh() {
+  refreshing.value = true
+  loadError.value = ''
+  try {
+    await load()
+  } finally {
+    refreshing.value = false
+  }
+}
+
 onMounted(load)
 </script>
 
 <style scoped>
 .hero {
   position: relative;
-  padding: 36px 0 16px;
+  padding: 16px 0 10px;
   /* v4.8.1 自检：光晕是右侧出血装饰，限制在本区块内避免页面横向溢出 */
   overflow: hidden;
+}
+.hero-top {
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
 }
 .hero-glow {
   position: absolute;
@@ -564,25 +585,25 @@ onMounted(load)
 }
 .hero-title {
   font-family: var(--hz-font-head);
-  font-size: 52px;
+  font-size: 38px;
   font-weight: 600;
   letter-spacing: -0.02em;
-  line-height: 1.1;
+  line-height: 1.15;
   margin: 0;
   color: var(--hz-text);
 }
 .hero-sub {
-  font-size: 16.5px;
+  font-size: 14.5px;
   color: var(--hz-text-2);
-  margin: 16px 0 0;
+  margin: 8px 0 0;
   max-width: 680px;
-  line-height: 1.65;
+  line-height: 1.6;
 }
 .hero-chips {
   display: flex;
   flex-wrap: wrap;
-  gap: 10px;
-  margin-top: 26px;
+  gap: 8px;
+  margin-top: 16px;
 }
 .chip {
   display: inline-flex;

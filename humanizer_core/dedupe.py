@@ -131,12 +131,18 @@ def _decide(text: str, sent_texts, threshold: float):
 
     # 判定 3（拼接）：分段发送后全文拼着重发；顺带覆盖待发内容已是
     # 已发内容子集的情形（仅当子集占比足够大，见 MIN_SUBSET_COVERAGE）。
+    # v4.3.13（D-2）：同样校验关键差异词，避免单条否定/时间词增删
+    # （如「不去图书馆…」vs「去图书馆…」）被拼接规则抢先吞掉。
+    saw_key_diff = False
     joined = "".join(norms)
     if len(joined) >= MIN_NORM_LEN:
-        if joined in a:
-            return 1.0, REASON_JOINED
-        if a in joined and len(a) / len(joined) >= MIN_SUBSET_COVERAGE:
-            return 1.0, REASON_JOINED
+        if joined in a or (
+            a in joined and len(a) / len(joined) >= MIN_SUBSET_COVERAGE
+        ):
+            if _differs_only_in_key_tokens(a, joined):
+                saw_key_diff = True
+            else:
+                return 1.0, REASON_JOINED
 
     best = 0.0
     for b in norms:
@@ -147,18 +153,23 @@ def _decide(text: str, sent_texts, threshold: float):
             # 不构成包含，但若一条是另一条的前缀（如「他说不去」/「他说不去吗」
             # 之外的时间词替换场景），仍可能误判。
             if _differs_only_in_key_tokens(a, b):
+                saw_key_diff = True
                 continue
             return 1.0, REASON_CONTAINED
         # 判定 1（相似）：改写型复读。autojunk=False：默认值在长文本上
         # 会把高频字当 junk 导致 ratio 失真。
         r = SequenceMatcher(None, a, b, autojunk=False).ratio()
+        # v4.3.13（D-2）：仅差关键实词时只跳过当前条目，不再提前 return，
+        # 以免漏检后续条目中的真正逐字复读。
+        if r >= threshold and _differs_only_in_key_tokens(a, b):
+            saw_key_diff = True
+            continue
         if r > best:
-            # v4.3.9（R8 审查）：高相似但仅差关键实词 → 语义不同，不记入 best。
-            if r >= threshold and _differs_only_in_key_tokens(a, b):
-                return 0.0, REASON_KEY_DIFF
             best = r
     if best >= threshold:
         return best, REASON_SCORE
+    if saw_key_diff:
+        return 0.0, REASON_KEY_DIFF
     return 0.0, REASON_BELOW
 
 

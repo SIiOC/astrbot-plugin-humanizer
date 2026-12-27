@@ -35,8 +35,6 @@ _ROOT = Path(__file__).resolve().parent.parent
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
-from services.growth_adapter import GrowthAdapter  # noqa: E402
-
 _DUMMY_PLATFORM = "qq_main"
 _DUMMY_USER_ID = "10001"
 _DUMMY_GROUP_ID = "30001"
@@ -68,109 +66,6 @@ class _FakeEvent:
 
     def set_extra(self, key, value):
         self.extra[key] = value
-
-
-# ---------------------------------------------------------------------------
-# 2. services/growth_adapter.py: v4.30+ / ≤4.29 resolve_selected_persona 兼容
-# ---------------------------------------------------------------------------
-
-
-class TestGrowthAdapterPersonaCompat(unittest.IsolatedAsyncioTestCase):
-    async def asyncSetUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.root = Path(self.temp.name) / "plugin"
-        self.cfg = {"enabled": True}
-        self.req = SimpleNamespace(conversation=SimpleNamespace(persona_id="role-a"))
-
-    async def asyncTearDown(self):
-        self.temp.cleanup()
-
-    async def test_v430_two_arg_three_tuple_signature_works(self):
-        """v4.30+ 仅接受 (*, umo, platform_name) 并返回 3 元组。"""
-        calls = []
-
-        async def resolve_v430(*, umo, platform_name):
-            calls.append((umo, platform_name))
-            return ("role-a", {"prompt": "configured persona A"}, False)
-
-        ctx = SimpleNamespace(
-            persona_manager=SimpleNamespace(resolve_selected_persona=resolve_v430),
-            get_config=lambda **_kw: {},
-        )
-        adapter = GrowthAdapter(self.root, lambda: self.cfg, ctx)
-        self.addCleanup(adapter.close)
-
-        event = _FakeEvent()
-        await adapter.prepare(event, self.req)
-
-        self.assertEqual(calls, [(_DUMMY_PRIVATE_UMO, "aiocqhttp")])
-        scope = event.extra.get("_humanizer_growth_scope")
-        self.assertTrue(scope)
-        self.assertEqual(adapter.failures(), {})
-        self.assertEqual(adapter.snapshot(scope)["user_turns"], 1)
-
-    async def test_legacy_429_four_arg_four_tuple_signature_fallback(self):
-        """≤4.29 必选 4 关键字参数并返回 4 元组，捕获 TypeError 后正确回退。"""
-        calls = []
-
-        async def resolve_legacy(
-            *, umo, conversation_persona_id, platform_name, provider_settings
-        ):
-            calls.append((umo, conversation_persona_id, platform_name, provider_settings))
-            return ("role-a", {"prompt": "configured persona A"}, None, True)
-
-        ctx = SimpleNamespace(
-            persona_manager=SimpleNamespace(resolve_selected_persona=resolve_legacy),
-            get_config=lambda **_kw: {"provider_settings": {"k": "v"}},
-        )
-        adapter = GrowthAdapter(self.root, lambda: self.cfg, ctx)
-        self.addCleanup(adapter.close)
-
-        event = _FakeEvent()
-        await adapter.prepare(event, self.req)
-
-        self.assertEqual(
-            calls,
-            [(_DUMMY_PRIVATE_UMO, "role-a", "aiocqhttp", {"k": "v"})],
-        )
-        scope = event.extra.get("_humanizer_growth_scope")
-        self.assertTrue(scope)
-        self.assertEqual(adapter.failures(), {})
-        self.assertEqual(adapter.snapshot(scope)["user_turns"], 1)
-
-    async def test_v430_and_legacy_produce_identical_scope_for_same_persona(self):
-        """升级宿主从 ≤4.29 到 v4.30+ 时，同会话同人设生成的 scope 必须一致。"""
-
-        async def resolve_v430(*, umo, platform_name):
-            return ("role-a", {"prompt": "same prompt"}, True)
-
-        async def resolve_legacy(
-            *, umo, conversation_persona_id, platform_name, provider_settings
-        ):
-            return ("role-a", {"prompt": "same prompt"}, "ignored", True)
-
-        ctx_new = SimpleNamespace(
-            persona_manager=SimpleNamespace(resolve_selected_persona=resolve_v430),
-            get_config=lambda **_kw: {},
-        )
-        ctx_old = SimpleNamespace(
-            persona_manager=SimpleNamespace(resolve_selected_persona=resolve_legacy),
-            get_config=lambda **_kw: {},
-        )
-        ad_new = GrowthAdapter(self.root / "new", lambda: self.cfg, ctx_new)
-        ad_old = GrowthAdapter(self.root / "old", lambda: self.cfg, ctx_old)
-        self.addCleanup(ad_new.close)
-        self.addCleanup(ad_old.close)
-
-        ev_new = _FakeEvent(span="s1")
-        ev_old = _FakeEvent(span="s2")
-        await ad_new.prepare(ev_new, self.req)
-        await ad_old.prepare(ev_old, self.req)
-
-        self.assertEqual(
-            ev_new.extra["_humanizer_growth_scope"],
-            ev_old.extra["_humanizer_growth_scope"],
-        )
 
 
 # ---------------------------------------------------------------------------

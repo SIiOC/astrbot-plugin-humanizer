@@ -301,36 +301,21 @@ STATE_OWNERSHIP_GUARD = (
 
 
 def build_state_block(
-    now: datetime,
+    now: datetime | None = None,
     gap_text: str = "",
     state_text: str = "",
-    include_wall_clock: bool = True,
     state_label: str = "当前状态",
     rhythm_text: str = "",
     continuity_line: str = "",
     calendar_line: str = "",
-    days_line: str = "",
     last_chat_line: str = "",
 ) -> str:
-    """组装统一的时间上下文注入块（墙钟 + 距上次交流 + 生活状态 + 节奏 + 连续性）。
+    """组装统一的时间上下文注入块（距上次交流 + 双向间隔 + 生活状态 + 节奏 + 连续性 + 历法）。
 
-    单一事实源：墙钟只出现一次；生活状态行标签可切换——
-    - LLM 时间线模式：state_label="你自己当前时段"（"下午 · 咖啡店打工 · 心情带劲"；
-      v4.3.11 起主链改用此标签明确主语，旧的「当前时段」仅 deprecated 包装仍用）
-    - 基础模式：state_label="你自己当前状态"（"你正在：吃早饭 · 心情：平静"）
-    - rhythm_text（v3.5.0 节奏引擎）：可选的对话节奏指令行（hot/cold 档注入，
-      warm 档为空串不注入）
-    - continuity_line（v3.6.0 连续性分级）：可选的「隔了多久、该用什么方式
-      重新开口」指令行（短中断/隔夜/隔几天/久别各有一档，连续聊天为空串）
-    - calendar_line（v3.7.0 历法感知）：可选的农历/节日/节气行（敏感日自带
-      说话护栏）；days_line（v3.7.0 相识天数）：可选的「认识第 N 天」行
-    - last_chat_line（v3.8.0 双向间隔）：可选的「对方最后发言 X · 你最后
-      发言 Y」行（两侧独立计时，gap/连续性只有合并口径）
+    当前墙钟时间已由宿主核心注入，相识天数已移除，此处不再重复输出。
     调用方保证至少有一项内容，否则返回的空块由调用方过滤。
     """
     lines = ["<time_context>"]
-    if include_wall_clock:
-        lines.append(f"当前时间：{format_wall_clock(now)}")
     if gap_text:
         lines.append(f"距上次交流：{gap_text}")
     if last_chat_line:
@@ -345,8 +330,6 @@ def build_state_block(
         lines.append(continuity_line)
     if calendar_line:
         lines.append(calendar_line)
-    if days_line:
-        lines.append(days_line)
     lines.append("以上为真实时间，请以此为准；与话题无关时无需主动提及时间。")
     lines.append("</time_context>")
     return "\n".join(lines)
@@ -587,20 +570,17 @@ def render_last_chat_line(user_ts, ai_ts, now_ts=None) -> str:
 
 
 def build_time_block(
-    now: datetime,
+    now: datetime | None = None,
     gap_text: str = "",
     slot_text: str = "",
-    include_wall_clock: bool = True,
 ) -> str:
     """LLM 时间线模式注入块（时段行用「当前时段」标签，兼容历史格式）。
 
     .. deprecated:: v4.3.1
-        自 v4.3.1 起无生产调用方（审查 A8，生产链路用 build_state_block），
-        保留供既有测试与潜在外部引用；新代码请用 build_state_block。行为不变。
+        保留供既有测试与潜在外部引用；新代码请用 build_state_block。
     """
     return build_state_block(
         now, gap_text, slot_text,
-        include_wall_clock=include_wall_clock,
         state_label="当前时段",
     )
 

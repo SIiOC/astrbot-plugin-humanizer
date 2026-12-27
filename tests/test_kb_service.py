@@ -242,9 +242,9 @@ class TestKBService(unittest.TestCase):
         }
         self.run_job()
         self.assertEqual(self.manager.kb.deletes, ["old-builtin"])
-        # Current main behavior reuploads both source groups after deleting the
-        # incomplete one; this preserves that idempotent recovery path.
-        self.assertEqual(len(self.manager.kb.uploads), 3)
+        # v4.3.13（B-6）：指纹一致时的部分分组恢复，仅重传不完整的内置组，
+        # 不再重复上传已完整的用户组（避免知识库中出现重复文档）。
+        self.assertEqual(len(self.manager.kb.uploads), 2)
         self.assertEqual(
             sum(
                 upload["file_name"].startswith(self.kb_name + "__内置_")
