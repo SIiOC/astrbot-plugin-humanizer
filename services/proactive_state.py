@@ -32,11 +32,13 @@ from humanizer_core.emotion import (
     parse_thresholds_days,
 )
 from humanizer_core.proactive import (
+    RECENT_SENT_MAX_PER_SESSION,
     arm_followup_decision,
     compute_next_delay,
     compute_next_delay_adaptive,
     parse_proactive_extras,
     parse_proactive_state,
+    parse_recent_sent,
 )
 
 # 预置话题使用记录的保留窗口（天）：超期不恢复，防状态文件无限增长
@@ -104,6 +106,8 @@ class ProactiveState:
         self.umo_self_ids: dict[str, str] = {}
         # 跨天冷落弧线已触达的最高档位（与短周期 max_unanswered 解耦，用户回复即清零）
         self.cold_war_sent_stage: dict[str, str] = {}
+        # v4.3.14：每会话最近已发主动消息摘要（防开场/套路复读，最多保留 5 条）
+        self.recent_sent: dict[str, list[dict]] = {}
 
     # -- 依赖适配 ---------------------------------------------------------
     def _cfg_value(self, key: str, default: Any) -> Any:
@@ -223,6 +227,7 @@ class ProactiveState:
                     s = str(stg or "").strip()
                     if u and cold_war_stage_rank(s) > 0:
                         self.cold_war_sent_stage[u] = s
+            self.recent_sent.update(parse_recent_sent(data))
             self._log(
                 "info",
                 f"[Humanizer] 已恢复 {len(self.triggers)} 个会话的主动聊天状态",
@@ -253,6 +258,8 @@ class ProactiveState:
                 payload["umo_self_ids"] = self.umo_self_ids
             if self.cold_war_sent_stage:
                 payload["cold_war_sent_stage"] = self.cold_war_sent_stage
+            if self.recent_sent:
+                payload["recent_sent"] = self.recent_sent
             tmp.write_text(
                 json.dumps(
                     payload,
@@ -388,6 +395,7 @@ class ProactiveState:
             self.last_user_ts.pop(umo, None)
             self.followups.pop(umo, None)
             self.cold_war_sent_stage.pop(umo, None)
+            self.recent_sent.pop(umo, None)
         return stale
 
     def drop_session(self, umo: str) -> None:
@@ -397,6 +405,34 @@ class ProactiveState:
         self.last_user_ts.pop(umo, None)
         self.followups.pop(umo, None)
         self.cold_war_sent_stage.pop(umo, None)
+        self.recent_sent.pop(umo, None)
+
+    def recent_sent_for(self, umo: str, limit: int = 4) -> list[dict]:
+        """返回某会话最近已发主动消息的只读副本。"""
+        rows = self.recent_sent.get(str(umo or "").strip()) or []
+        lim = max(1, int(limit or 4))
+        return [dict(item) for item in rows[-lim:]]
+
+    def record_sent(
+        self,
+        umo: str,
+        text: str,
+        *,
+        now: float | None = None,
+        max_items: int = RECENT_SENT_MAX_PER_SESSION,
+        max_chars: int = 100,
+    ) -> None:
+        """记录一条已确认发出的主动消息（用于后续防开场与套路重复）。"""
+        u = str(umo or "").strip()
+        cleaned = " ".join(str(text or "").split()).strip()
+        if not u or not cleaned:
+            return
+        ts = round(self._clock() if now is None else float(now), 1)
+        bucket = self.recent_sent.setdefault(u, [])
+        bucket.append({"ts": ts, "text": cleaned[:max_chars]})
+        cap = max(1, int(max_items or RECENT_SENT_MAX_PER_SESSION))
+        if len(bucket) > cap:
+            del bucket[:-cap]
 
     def pending_cold_war_stage(self, umo: str, now: float | None = None) -> str:
         """若跨过新的冷落天数档位（1/3/7/14 天）且尚未触达，返回新档位名，否则空串。

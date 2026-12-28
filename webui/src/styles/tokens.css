@@ -1,79 +1,142 @@
 /**
- * v4.5.0 设计 token —— 暖沙大地色（Warm Sand）：
- * 米棕纸感底 + 奶白卡片 + 赭石强调 + 橄榄辅助 + 衬线标题。
- * 变量名沿用 Moonshot 时期（--hz-pink 语义已变为「强调色」），避免逐页重写。
+ * v4.3.14 设计 token —— 丰川祥子双面剧场主题（Togawa Sakiko / Oblivionis）：
+ * - 日间（白昼琴房）：晴瓷冰蓝 + 象牙白卡片 + 香槟金雕花 + 衬线标题
+ * - 夜间（月夜剧场）：Oblivionis 深蓝天鹅绒 + 星蓝高光 + 镀金角线 + 绯红幕布
+ *
+ * 变量名保持 --hz-* 兼容全部历史页面与对比度回归（WCAG AA ≥ 4.5:1）。
  */
 :root {
-  /* 底色：暖沙纸面 + 奶白面板 */
-  --hz-bg: #f2e9d8;
-  --hz-card: #fbf5e9;
-  --hz-card-2: #f6eedf;
-  --hz-hairline: rgba(76, 54, 30, 0.16);
-  --hz-hairline-strong: rgba(76, 54, 30, 0.28);
+  /* 底色：白昼琴房晴瓷浅蓝 + 象牙白玻璃卡片 */
+  --hz-bg: #f3f7fc;
+  --hz-card: rgba(255, 255, 255, 0.90);
+  --hz-card-solid: #ffffff;
+  --hz-card-2: #eaf2fb;
+  --hz-hairline: rgba(66, 114, 174, 0.17);
+  --hz-hairline-strong: rgba(66, 114, 174, 0.32);
+  --hz-border: rgba(66, 114, 174, 0.20);
 
-  /* 文字：暖黑 / 暖灰分层（正文对比度 ≥ 4.5:1） */
-  --hz-text: #2c241b;
-  --hz-text-2: #5f5142;
-  --hz-text-3: #6f5d49;
+  /* 文字：深海蓝墨层级（--hz-text-3 对 --hz-bg 对比度 5.65:1 ≥ 4.5） */
+  --hz-text: #1b2a42;
+  --hz-text-2: #435773;
+  --hz-text-3: #4f627d;
 
-  /* 主色：赭石（原品牌粉位置）；文字/图标用加深档，实心按钮单独保留 */
-  --hz-pink: #98461f;
-  --hz-pink-solid: #a4552b;
-  --hz-pink-soft: rgba(164, 85, 43, 0.12);
+  /* 主色：祥子瓷蓝（文字/图标用加深档 5.43:1 ≥ 4.5，实心按钮用清透蓝） */
+  --hz-pink: #2f66a3;
+  --hz-accent: #2f66a3;
+  --hz-pink-solid: #4882c2;
+  --hz-pink-hover: #3a73b3;
+  --hz-pink-pressed: #2c5c94;
+  --hz-pink-soft: rgba(72, 130, 194, 0.12);
 
-  /* 辅助色：橄榄 */
-  --hz-olive: #6b7a45;
+  /* 祥子特征辅助色：香槟金瞳 + 绯红红茶玫瑰 + 翡绿状态 */
+  --hz-gold: #b5862e;
+  --hz-gold-soft: rgba(197, 155, 72, 0.14);
+  --hz-gold-border: rgba(197, 155, 72, 0.44);
+  --hz-rose: #b85d7c;
+  --hz-rose-soft: rgba(184, 93, 124, 0.12);
+  --hz-olive: #3b7d6e;
+  --hz-green: #3b7d6e;
 
-  /* 标题字体：衬线（Warm Sand 的核心特征） */
-  --hz-font-head: Georgia, "Songti SC", "SimSun", "Noto Serif SC", serif;
+  /* 钢琴与乐谱装饰色 */
+  --hz-piano-white: #ffffff;
+  --hz-piano-white-active: #dcebfb;
+  --hz-piano-black: #1e2d47;
+  --hz-piano-black-active: #4882c2;
+  --hz-staff: rgba(72, 130, 194, 0.09);
+  --hz-curtain: linear-gradient(
+    90deg,
+    rgba(72, 130, 194, 0.22),
+    rgba(197, 155, 72, 0.26),
+    rgba(184, 93, 124, 0.18),
+    rgba(72, 130, 194, 0.22)
+  );
+
+  /* 标题字体：衬线（优雅大小姐乐谱气质） */
+  --hz-font-head: Georgia, "Songti SC", "STSong", "Noto Serif SC", "SimSun", serif;
+  --hz-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 
   /* 圆角 */
-  --hz-radius-card: 14px;
+  --hz-radius-card: 16px;
   --hz-radius-ctl: 10px;
   --hz-radius-pill: 9999px;
 
-  /* 阴影：暖色轻投影（纸感，不靠明度差分层） */
-  --hz-shadow-pop: 0 16px 40px rgba(90, 64, 30, 0.16);
-  --hz-shadow-card: 0 10px 26px rgba(90, 64, 30, 0.08);
+  /* 阴影：清透天光蓝影 */
+  --hz-shadow-pop: 0 18px 42px rgba(34, 68, 118, 0.16);
+  --hz-shadow-card: 0 10px 28px -8px rgba(34, 68, 118, 0.11);
 
   /* 缓动 */
   --hz-ease: cubic-bezier(0.28, 0, 0.22, 1);
 
   /* 布局 */
-  --hz-content-w: 1120px;
-  --hz-nav-h: 52px;
-  --hz-nav-bg: rgba(242, 233, 216, 0.82);
-  --hz-nav-active: rgba(76, 54, 30, 0.1);
+  --hz-content-w: 1180px;
+  --hz-sidebar-w: 236px;
+  --hz-nav-h: 56px;
+  --hz-nav-bg: rgba(247, 251, 255, 0.84);
+  --hz-nav-active: rgba(72, 130, 194, 0.13);
 }
 
-/* ===== v4.7.0 暖沙·夜：同一色系的低亮变体（导航切换写入 data-theme） ===== */
+/* ===== 月夜剧场 · Oblivionis（data-theme="night"） ===== */
 :root[data-theme="night"] {
-  --hz-bg: #221b15;
-  --hz-card: #2e261d;
-  --hz-card-2: #3a3026;
-  --hz-hairline: rgba(255, 236, 210, 0.14);
-  --hz-hairline-strong: rgba(255, 236, 210, 0.26);
-  --hz-text: #f4ead8;
-  --hz-text-2: #d6c6ad;
-  --hz-text-3: #b7a58c;
-  --hz-pink: #e0a06a;
-  --hz-pink-solid: #b96a3a;
-  --hz-pink-soft: rgba(224, 160, 106, 0.14);
-  --hz-olive: #a9b87b;
-  --hz-shadow-card: 0 10px 26px rgba(0, 0, 0, 0.32);
-  --hz-shadow-pop: 0 16px 40px rgba(0, 0, 0, 0.46);
-  --hz-nav-bg: rgba(34, 27, 21, 0.84);
-  --hz-nav-active: rgba(255, 236, 210, 0.1);
+  --hz-bg: #0d1220;
+  --hz-card: rgba(21, 29, 50, 0.88);
+  --hz-card-solid: #151d32;
+  --hz-card-2: #1e2a48;
+  --hz-hairline: rgba(138, 194, 248, 0.16);
+  --hz-hairline-strong: rgba(138, 194, 248, 0.30);
+  --hz-border: rgba(138, 194, 248, 0.20);
+
+  --hz-text: #eaf2ff;
+  --hz-text-2: #b8cae6;
+  --hz-text-3: #8fa6c9;
+
+  --hz-pink: #82bef7;
+  --hz-accent: #82bef7;
+  --hz-pink-solid: #4f8ed1;
+  --hz-pink-hover: #64a0de;
+  --hz-pink-pressed: #3b76b8;
+  --hz-pink-soft: rgba(130, 190, 247, 0.15);
+
+  --hz-gold: #e2bc6d;
+  --hz-gold-soft: rgba(226, 188, 109, 0.14);
+  --hz-gold-border: rgba(226, 188, 109, 0.36);
+  --hz-rose: #de7d9f;
+  --hz-rose-soft: rgba(222, 125, 159, 0.15);
+  --hz-olive: #6bc4ad;
+  --hz-green: #6bc4ad;
+
+  --hz-piano-white: #dce8f8;
+  --hz-piano-white-active: #82bef7;
+  --hz-piano-black: #080c17;
+  --hz-piano-black-active: #e2bc6d;
+  --hz-staff: rgba(130, 190, 247, 0.08);
+  --hz-curtain: linear-gradient(
+    90deg,
+    rgba(164, 52, 92, 0.45),
+    rgba(226, 188, 109, 0.36),
+    rgba(164, 52, 92, 0.45)
+  );
+
+  --hz-shadow-card: 0 12px 32px -6px rgba(0, 0, 0, 0.48);
+  --hz-shadow-pop: 0 18px 46px rgba(0, 0, 0, 0.62);
+  --hz-nav-bg: rgba(13, 18, 32, 0.86);
+  --hz-nav-active: rgba(130, 190, 247, 0.15);
 }
+
 :root[data-theme="night"] body {
   background-color: var(--hz-bg);
   background-image:
-    radial-gradient(760px 320px at 8% -8%, rgba(224, 160, 106, 0.1), transparent 60%),
-    radial-gradient(900px 380px at 94% -12%, rgba(169, 184, 123, 0.07), transparent 60%),
-    radial-gradient(rgba(255, 236, 210, 0.05) 1px, transparent 1px);
+    radial-gradient(820px 360px at 8% -6%, rgba(102, 166, 238, 0.16), transparent 62%),
+    radial-gradient(880px 420px at 94% 4%, rgba(226, 188, 109, 0.10), transparent 58%),
+    radial-gradient(760px 360px at 78% 96%, rgba(184, 72, 112, 0.10), transparent 62%),
+    radial-gradient(rgba(186, 214, 255, 0.06) 1px, transparent 1px);
 }
 
-/* 全局字体栈：系统字体，不引 web 字体（iframe 离线可用） */
+/* 雅致日常档隐藏满浓度专属装饰 */
+:root[data-density="refined"] .sk-rich-only {
+  display: none !important;
+}
+
+/* 全局字体栈：系统字体，不引外部 web 字体（iframe 离线可用） */
 html,
 body,
 #app {
@@ -85,36 +148,88 @@ body,
 body {
   margin: 0;
   color: var(--hz-text);
-  letter-spacing: -0.01em;
+  letter-spacing: -0.008em;
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
-  /* 暖沙纸面：左上赭石、右上橄榄的极淡雾彩 + 细点纹理 */
+  /* 白昼琴房：冰蓝天光 + 香槟金微曦 + 细腻瓷点底纹 */
   background-color: var(--hz-bg);
   background-image:
-    radial-gradient(760px 320px at 8% -8%, rgba(164, 85, 43, 0.1), transparent 60%),
-    radial-gradient(900px 380px at 94% -12%, rgba(107, 122, 69, 0.08), transparent 60%),
-    radial-gradient(rgba(76, 54, 30, 0.05) 1px, transparent 1px);
-  background-size: auto, auto, 26px 26px;
+    radial-gradient(800px 360px at 10% -8%, rgba(124, 178, 236, 0.22), transparent 62%),
+    radial-gradient(860px 380px at 92% -6%, rgba(206, 169, 98, 0.13), transparent 58%),
+    radial-gradient(700px 340px at 80% 96%, rgba(124, 178, 236, 0.14), transparent 60%),
+    radial-gradient(rgba(66, 114, 174, 0.055) 1px, transparent 1px);
+  background-size: auto, auto, auto, 26px 26px;
   background-attachment: fixed;
+  transition: background-color 0.35s var(--hz-ease), color 0.3s var(--hz-ease);
 }
 
-/* 衬线标题：页面主标题与总览 Hero */
+/* 衬线标题 */
 h1,
 .page-title,
-.hero-title {
+.hero-title,
+.sk-serif {
   font-family: var(--hz-font-head);
   font-weight: 600;
-  letter-spacing: -0.015em;
+  letter-spacing: 0.01em;
 }
 
-/* ===== n-card 全局质感：奶白面板 + 暖色细边 + 轻投影 ===== */
+/* ===== n-card 全局质感：清透玻璃瓷面 + 细边 + 柔和投影 ===== */
 .n-card {
   background: var(--hz-card);
   border: 1px solid var(--hz-hairline);
   box-shadow: var(--hz-shadow-card);
+  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
+  transition: border-color 0.24s var(--hz-ease), box-shadow 0.24s var(--hz-ease);
+}
+.n-card:hover {
+  border-color: var(--hz-gold-border);
 }
 
-/* 可交互卡片：hover 轻微上浮 + 边线加深 */
+/* 镀金雕花角线（核心卡片 & 弹窗可用） */
+.sk-filigree {
+  position: relative;
+}
+.sk-filigree::before,
+.sk-filigree::after {
+  content: "";
+  position: absolute;
+  width: 12px;
+  height: 12px;
+  pointer-events: none;
+  opacity: 0.72;
+  z-index: 1;
+}
+.sk-filigree::before {
+  top: 7px;
+  left: 7px;
+  border-top: 1.5px solid var(--hz-gold);
+  border-left: 1.5px solid var(--hz-gold);
+  border-top-left-radius: 3px;
+}
+.sk-filigree::after {
+  bottom: 7px;
+  right: 7px;
+  border-bottom: 1.5px solid var(--hz-gold);
+  border-right: 1.5px solid var(--hz-gold);
+  border-bottom-right-radius: 3px;
+}
+
+/* 淡雅五线谱底纹 */
+.sk-staff-bg {
+  background-image: repeating-linear-gradient(
+    to bottom,
+    transparent 0px,
+    transparent 7px,
+    var(--hz-staff) 7px,
+    var(--hz-staff) 8px
+  );
+  background-size: 100% 42px;
+  background-position: 0 12px;
+  background-repeat: no-repeat;
+}
+
+/* 可交互卡片：hover 轻微上浮 + 金蓝细边 */
 .hz-lift {
   transition: transform 0.25s var(--hz-ease), background 0.25s var(--hz-ease),
     border-color 0.25s var(--hz-ease), box-shadow 0.25s var(--hz-ease);
@@ -122,49 +237,66 @@ h1,
 .hz-lift:hover {
   transform: translateY(-2px);
   background: var(--hz-card-2);
-  border-color: var(--hz-hairline-strong);
+  border-color: var(--hz-gold-border);
   box-shadow: var(--hz-shadow-card);
 }
 
-/* ===== 实心主按钮：赭石胶囊（ghost/quaternary 不受影响） ===== */
+/* ===== 实心主按钮：祥子瓷蓝胶囊 ===== */
 .n-button.n-button--primary-type:not(.n-button--ghost):not(.n-button--quaternary):not(.n-button--tertiary) {
   background: var(--hz-pink-solid);
   border: none;
-  color: #fff8ec;
+  color: #f8fbff;
   transition: background 0.2s var(--hz-ease), transform 0.2s var(--hz-ease);
 }
 .n-button.n-button--primary-type:not(.n-button--ghost):not(.n-button--quaternary):not(.n-button--tertiary):hover {
-  background: #b86334;
+  background: var(--hz-pink-hover);
 }
 .n-button.n-button--primary-type:not(.n-button--ghost):not(.n-button--quaternary):not(.n-button--tertiary):active {
-  background: #8f4724;
+  background: var(--hz-pink-pressed);
 }
 
-/* 统一区块节奏：大留白 */
+/* 统一区块节奏 */
 .hz-section + .hz-section {
-  margin-top: 36px;
+  margin-top: 28px;
 }
 
-/* ===== 动效：克制入场 / 呼吸 / 状态脉冲 ===== */
+/* ===== 动效：入场 / 呼吸 / 脉冲 / 宿命齿轮 / 漂浮星尘 ===== */
 @keyframes hz-rise {
   from { opacity: 0; transform: translateY(12px); }
   to { opacity: 1; transform: none; }
 }
 @keyframes hz-breathe {
-  0%, 100% { opacity: 0.6; transform: scale(1); }
+  0%, 100% { opacity: 0.65; transform: scale(1); }
   50% { opacity: 1; transform: scale(1.05); }
 }
 @keyframes hz-ping {
   0% { transform: scale(1); opacity: 0.55; }
   70%, 100% { transform: scale(2.6); opacity: 0; }
 }
-
-/* 卡片/区块入场：淡入上移（配合 animationDelay 做瀑布 stagger） */
-.hz-reveal {
-  animation: hz-rise 0.55s var(--hz-ease) both;
+@keyframes sk-spin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+@keyframes sk-float {
+  0% { transform: translateY(0) translateX(0) rotate(0deg); opacity: 0; }
+  16% { opacity: 0.52; }
+  84% { opacity: 0.42; }
+  100% { transform: translateY(240px) translateX(26px) rotate(140deg); opacity: 0; }
 }
 
-/* 运行状态点：on 橄榄绿呼吸脉冲，off 静止暖灰 */
+.hz-reveal {
+  animation: hz-rise 0.5s var(--hz-ease) both;
+}
+.sk-gear-spin {
+  animation: sk-spin 38s linear infinite;
+  transform-origin: center;
+}
+.sk-gear-spin-rev {
+  animation: sk-spin 52s linear infinite reverse;
+  transform-origin: center;
+}
+
+/* 运行状态点 */
 .hz-dot {
   width: 8px;
   height: 8px;
@@ -173,7 +305,7 @@ h1,
   position: relative;
 }
 .hz-dot.on { background: var(--hz-olive); }
-.hz-dot.off { background: #c9bda8; }
+.hz-dot.off { background: #9db0c9; }
 .hz-dot.on::after {
   content: "";
   position: absolute;
@@ -183,35 +315,39 @@ h1,
   animation: hz-ping 2.4s var(--hz-ease) infinite;
 }
 
-/* 用户系统开启"减少动态效果"时全部静止 */
 @media (prefers-reduced-motion: reduce) {
   .hz-reveal,
   .hz-dot.on::after,
   .hz-lift,
   .n-button,
-  .nav-item {
+  .nav-item,
+  .sk-gear-spin,
+  .sk-gear-spin-rev,
+  .sk-particle {
     animation: none !important;
     transition: none !important;
   }
 }
 
-/* 暖色细滚动条与文本选中（插件页 iframe 内的边缘质感） */
+/* 细滚动条与文本选中 */
 ::-webkit-scrollbar {
-  width: 10px;
-  height: 10px;
+  width: 9px;
+  height: 9px;
 }
 ::-webkit-scrollbar-track {
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: rgba(76, 54, 30, 0.20);
+  background: var(--hz-hairline-strong);
   border-radius: 8px;
-  border: 2px solid var(--hz-bg);
+  border: 2px solid transparent;
+  background-clip: content-box;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(76, 54, 30, 0.32);
+  background: var(--hz-pink);
+  background-clip: content-box;
 }
 ::selection {
-  background: rgba(164, 85, 43, 0.22);
+  background: var(--hz-pink-soft);
   color: var(--hz-text);
 }

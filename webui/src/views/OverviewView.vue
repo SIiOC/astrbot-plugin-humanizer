@@ -4,19 +4,66 @@
       <n-alert v-if="loadError" type="error" :bordered="false" class="hz-section">
         控制台数据读取失败：{{ loadError }}（以下状态可能显示为空 / 为 0，不代表真实情况）
       </n-alert>
-      <!-- hero：紧凑标题 + 刷新按钮 + 核心状态胶囊（去重） -->
-      <section class="hero">
-        <div class="hero-glow" aria-hidden="true"></div>
+
+      <!-- hero：丰川祥子官方立绘双面横幅（白昼私服立绘 ⇄ 月夜 Oblivionis 舞台立绘；支持自定义宽图覆盖） -->
+      <section
+        class="hero sk-filigree sk-staff-bg"
+        :class="[themeMode === 'night' ? 'is-night-stage' : 'is-day-stage', { 'has-custom-banner': hasCustomHeroBanner }]"
+      >
+        <template v-if="hasCustomHeroBanner">
+          <div
+            class="hero-artwork"
+            aria-hidden="true"
+            :style="{
+              backgroundImage: `url(${heroArtwork})`,
+              backgroundPosition: `right ${heroArtworkPosY}%`,
+            }"
+          ></div>
+          <div class="hero-scrim" aria-hidden="true"></div>
+        </template>
+        <template v-else>
+          <div class="hero-glow" aria-hidden="true"></div>
+          <svg class="hero-gear hero-gear-lg sk-gear-spin sk-rich-only" viewBox="0 0 120 120" fill="none" stroke="var(--hz-gold)" stroke-width="1.6" aria-hidden="true">
+            <circle cx="60" cy="60" r="40" stroke-dasharray="4 4" />
+            <circle cx="60" cy="60" r="24" />
+            <path d="M60 10V22M60 98V110M10 60H22M98 60H110M24 24L33 33M87 87L96 96M96 24L87 33M33 87L24 96" />
+          </svg>
+          <img
+            :src="heroArtwork"
+            alt="丰川祥子官方立绘"
+            class="hero-standee"
+            aria-hidden="true"
+          />
+        </template>
+
         <div class="hero-top">
-          <div>
+          <div class="hero-copy">
+            <div class="hero-badges">
+              <span class="sk-stage-pill">
+                <span class="sk-pulse-dot"></span>
+                <span>{{ themeMode === 'night' ? 'Ave Mujica · Key. Oblivionis 演出中' : 'ごきげんよう · 丰川祥子值守中' }}</span>
+              </span>
+              <span class="sk-gold-pill">
+                {{ themeMode === 'night' ? '▽ 忘却之女神 · 蓝玫瑰' : '代表色 #7799CC · 客服 S' }}
+              </span>
+            </div>
             <h1 class="hero-title">好想成为人类啊</h1>
             <p class="hero-sub">
-              人类风格注入 · AI 痕迹去除 · 主动续聊。日常使用在聊天窗口，这里查看与调整插件状态。
+              {{
+                themeMode === 'night'
+                  ? '「欢迎来到迷子的乐园。在假面与蓝玫瑰之下，今夜的每一轮拟人对话由 Oblivionis 亲自调校。」'
+                  : '「你这个人，满脑子都只想着调参数呢……算了，风格注入、去痕与主动续聊都交给わたくし吧。」'
+              }}
             </p>
           </div>
-          <n-button size="small" tertiary :loading="refreshing" @click="refresh">
-            刷新状态
-          </n-button>
+          <div class="hero-actions">
+            <n-button size="small" tertiary class="sk-rich-only" @click="onPlayHaruhikage">
+              {{ playingTrack === 'haruhikage' ? '⏹ 停止演奏' : '🎹 演奏春日影' }}
+            </n-button>
+            <n-button size="small" tertiary :loading="refreshing" @click="refresh">
+              刷新状态
+            </n-button>
+          </div>
         </div>
         <div class="hero-chips hz-reveal" style="animation-delay: 80ms">
           <span class="chip" :title="status.started_at ? `启动于 ${fmtTime(status.started_at)}` : '插件运行版本'">
@@ -55,7 +102,7 @@
 
       <!-- v4.8.0：首装三步向导（按真实状态显示完成度，可关闭，仅首次展示） -->
       <section v-if="showOnboarding" class="hz-section onboarding hz-reveal" style="animation-delay: 100ms">
-        <n-card>
+        <n-card class="sk-filigree">
           <div class="onb-head">
             <span>第一次用？三步开始</span>
             <span class="onb-progress" :class="{ done: onboardingAllDone }">
@@ -122,40 +169,105 @@
         </n-grid>
       </section>
 
-      <!-- 最近趋势：注入字符 / 检索缓存命中（内存态，最近 20 轮） -->
-      <section class="hz-section hz-reveal" style="animation-delay: 240ms">
-        <n-grid :cols="2" responsive="screen" item-responsive :x-gap="16" :y-gap="16">
-          <n-grid-item span="2 s:2 m:1">
-            <n-card title="最近注入字符">
-              <SparkBars :values="injectRecent" />
-              <p class="dim trend-hint">最近 {{ injectRecent.length }} 轮，每根柱子为单轮注入字符数。</p>
-            </n-card>
-          </n-grid-item>
-          <n-grid-item span="2 s:2 m:1">
-            <n-card title="检索缓存命中">
-              <SparkBars :values="cacheRecent" hit-mode />
-              <p class="dim trend-hint">最近 {{ cacheRecent.length }} 次检索：橄榄=命中，灰色=未命中。</p>
-            </n-card>
-          </n-grid-item>
-        </n-grid>
-      </section>
+      <!-- v4.3.14：非对称 7:5 观测 Bento 区（左：本轮注入构成；右：注入折线 + 缓存命中灯珠） -->
+      <section class="hz-section obs-bento hz-reveal" style="animation-delay: 240ms">
+        <div class="obs-bento-grid">
+          <n-card title="本轮注入构成" class="sk-filigree obs-bento-main">
+            <template #header-extra>
+              <n-space align="center" :size="8">
+                <n-tag v-if="injectBudget.trimmed_turns > 0" size="small" round type="warning">
+                  已裁剪 {{ injectBudget.trimmed_turns }} 轮
+                </n-tag>
+                <n-button
+                  size="tiny"
+                  tertiary
+                  :disabled="!injectPreview.length"
+                  @click="showInjectPreview = true"
+                >
+                  查看本轮注入全文
+                </n-button>
+              </n-space>
+            </template>
 
-      <!-- v4.8.2：声明式注入管线的本轮构成 -->
-      <section v-if="pipeline.length" class="hz-section hz-reveal" style="animation-delay: 270ms">
-        <n-card title="本轮注入构成">
-          <div class="pipe-list">
-            <div v-for="p in pipeline" :key="p.name" class="pipe-row">
-              <span class="pipe-label">{{ p.label }}</span>
-              <div class="pipe-track">
-                <span class="pipe-fill" :style="{ width: pipeWidth(p) }"></span>
+            <template v-if="pipeline.length">
+              <!-- 极简双段总预算进度条（System 瓷蓝 + Tail 香槟金） -->
+              <div v-if="injectBudget.total_budget" class="budget-meter" aria-label="注入总预算占比">
+                <div class="budget-track">
+                  <span
+                    class="budget-seg is-sys"
+                    :style="{ width: `${injectSysPct}%` }"
+                    :title="`System 注入 ${injectBudget.last_system_chars} 字`"
+                  ></span>
+                  <span
+                    class="budget-seg is-tail"
+                    :style="{ width: `${injectTailPct}%` }"
+                    :title="`Tail 注入 ${injectBudget.last_tail_chars} 字`"
+                  ></span>
+                </div>
+                <div class="budget-legend">
+                  <span><i class="dot-sys"></i>System {{ injectBudget.last_system_chars }} 字</span>
+                  <span><i class="dot-tail"></i>Tail {{ injectBudget.last_tail_chars }} 字</span>
+                  <span><i class="dot-free"></i>剩余 {{ Math.max(0, injectBudget.total_budget - injectBudget.last_total_chars) }} 字</span>
+                  <span class="bm-ratio">{{ injectBudgetPct }}% · {{ injectBudget.last_total_chars }} / {{ injectBudget.total_budget }}</span>
+                </div>
               </div>
-              <span class="pipe-num">{{ p.last_chars }} 字</span>
-            </div>
+
+              <div class="pipe-list">
+                <div v-for="p in pipeline" :key="p.name" class="pipe-row">
+                  <span class="pipe-label">{{ p.label }}</span>
+                  <span class="pipe-place" :class="p.placement === 'system' ? 'is-sys' : 'is-tail'">
+                    {{ p.placement === 'system' ? 'SYS' : 'TAIL' }}
+                  </span>
+                  <div class="pipe-track">
+                    <span
+                      class="pipe-fill"
+                      :class="[
+                        p.placement === 'system' ? 'is-sys' : 'is-tail',
+                        { 'is-trimmed': p.truncated || p.dropped },
+                      ]"
+                      :style="{ width: pipeWidth(p) }"
+                    ></span>
+                  </div>
+                  <span class="pipe-num" :title="p.budget ? `单项上限 ${p.budget} 字` : ''">
+                    {{ p.last_chars }}<template v-if="p.budget"> / {{ p.budget }}</template> 字
+                    <template v-if="p.dropped">（超预算跳过）</template>
+                    <template v-else-if="p.truncated">（原 {{ p.raw_chars }}）</template>
+                  </span>
+                </div>
+              </div>
+              <p class="dim trend-hint pipe-foot-hint">
+                SYS 落在 system_prompt（瓷蓝，利于前缀缓存），TAIL 落在临时尾部（香槟金）；条长按各自单项预算占比渲染。
+              </p>
+            </template>
+            <p v-else class="viz-hint">暂无本轮注入明细，产生一轮对话后将在此展示各分段占比。</p>
+          </n-card>
+
+          <div class="obs-bento-side">
+            <n-card title="最近注入字符" class="obs-compact-card">
+              <template #header-extra>
+                <span v-if="injectRecent.length" class="obs-badge">
+                  均值 {{ injectRecentAvg }} · 峰值 {{ injectRecentPeak }}
+                </span>
+              </template>
+              <SparkBars :values="injectRecent" />
+              <p class="dim trend-hint">最近 {{ injectRecent.length }} 轮 · 悬停圆点看精确字数（虚线为均值）</p>
+            </n-card>
+
+            <n-card title="检索缓存命中" class="obs-compact-card">
+              <template #header-extra>
+                <span
+                  v-if="cacheRecent.length"
+                  class="obs-badge"
+                  :class="{ 'is-good': cacheRecentRate >= 50 }"
+                >
+                  命中率 {{ cacheRecentRate }}%
+                </span>
+              </template>
+              <SparkBars :values="cacheRecent" hit-mode />
+              <p class="dim trend-hint">最近 {{ cacheRecent.length }} 次（最新在右）· 翡绿=命中，空心=未命中</p>
+            </n-card>
           </div>
-          <p class="dim trend-hint">
-            来自声明式注入管线：顺序、落点与依赖集中声明；0 字表示该注入器本轮未生效。
-          </p>
-        </n-card>
+        </div>
       </section>
 
       <!-- 仪表盘：节奏 / 情绪 / 实时事件流 -->
@@ -223,6 +335,44 @@
       </section>
     </template>
   </n-spin>
+
+  <n-modal
+    v-model:show="showInjectPreview"
+    preset="card"
+    title="最近一轮实际注入全文"
+    class="preview-modal"
+  >
+    <template #header-extra>
+      <n-button size="tiny" tertiary :disabled="!injectPreview.length" @click="copyInjectPreview">
+        复制全文
+      </n-button>
+    </template>
+    <p class="dim preview-meta">
+      {{ injectBudget.last_ts ? `记录于 ${fmtTime(injectBudget.last_ts)}` : '暂无记录' }}
+      · 共 {{ injectBudget.last_total_chars }} 字（System {{ injectBudget.last_system_chars }} / Tail
+      {{ injectBudget.last_tail_chars }}，总预算 {{ injectBudget.total_budget }} 字）
+    </p>
+    <div v-if="injectPreview.length" class="preview-list">
+      <div v-for="seg in injectPreview" :key="seg.name" class="preview-item">
+        <div class="preview-item-head">
+          <n-space align="center" :size="6">
+            <strong>{{ seg.label || seg.name }}</strong>
+            <n-tag size="tiny" round :type="seg.placement === 'system' ? 'info' : 'default'">
+              {{ seg.placement === 'system' ? 'System' : 'Tail' }}
+            </n-tag>
+            <n-tag v-if="seg.dropped" size="tiny" round type="warning">超预算跳过</n-tag>
+            <n-tag v-else-if="seg.truncated" size="tiny" round type="warning">
+              已裁剪（{{ seg.raw_chars }} → {{ seg.chars }} 字）
+            </n-tag>
+          </n-space>
+          <span class="dim">{{ seg.chars }} 字</span>
+        </div>
+        <pre v-if="seg.text" class="preview-pre">{{ seg.text }}</pre>
+        <p v-else class="dim preview-empty-seg">（本段因超出总预算已跳过）</p>
+      </div>
+    </div>
+    <p v-else class="dim">还没有注入记录：触发一轮对话后再刷新即可查看。</p>
+  </n-modal>
 </template>
 
 <script setup lang="ts">
@@ -233,6 +383,7 @@ import {
   NCard,
   NGrid,
   NGridItem,
+  NModal,
   NSpace,
   NSpin,
   NTag,
@@ -243,8 +394,35 @@ import { Icon } from '@iconify/vue'
 import StatCard from '@/components/StatCard.vue'
 import SparkBars from '@/components/SparkBars.vue'
 import { useBridge } from '@/composables/useBridge'
+import { useSakikoTheme } from '@/composables/useSakikoTheme'
+import sakikoDayBanner from '@/assets/sakiko-day-banner.webp'
+import sakikoNightBanner from '@/assets/sakiko-night-banner.webp'
 
 const { apiGet, apiPost } = useBridge()
+const { themeMode, customVisual, playingTrack, playHaruhikageSnippet } = useSakikoTheme()
+const hasCustomHeroBanner = computed(() =>
+  themeMode.value === 'night' ? !!customVisual.value.nightBanner : !!customVisual.value.dayBanner,
+)
+const heroArtwork = computed(() =>
+  themeMode.value === 'night'
+    ? customVisual.value.nightBanner || sakikoNightBanner
+    : customVisual.value.dayBanner || sakikoDayBanner,
+)
+const heroArtworkPosY = computed(() =>
+  themeMode.value === 'night'
+    ? customVisual.value.nightBanner
+      ? customVisual.value.nightBannerPosY
+      : 6
+    : customVisual.value.dayBanner
+      ? customVisual.value.dayBannerPosY
+      : 6,
+)
+function onPlayHaruhikage() {
+  const started = playHaruhikageSnippet()
+  if (started) {
+    message.warning('「为什么要演奏春日影？！」 —— 丰川祥子', { duration: 3600 })
+  }
+}
 const dialog = useDialog()
 const message = useMessage()
 const loading = ref(true)
@@ -253,6 +431,7 @@ const status = ref<any>({})
 const dash = ref<any>({})
 const corpus = ref<any>({})
 const loadError = ref('')
+
 // v4.7.0：首装向导只在第一次进入时展示，关闭后写 localStorage
 const ONBOARDING_KEY = 'humanizer-onboarding-dismissed'
 const showOnboarding = ref(false)
@@ -271,6 +450,14 @@ function dismissOnboarding() {
 }
 const injectRecent = computed(() =>
   (dash.value.inject?.recent || []).map((v: any) => Number(v) || 0),
+)
+const injectRecentAvg = computed(() => {
+  if (!injectRecent.value.length) return 0
+  const sum = injectRecent.value.reduce((acc: number, v: number) => acc + v, 0)
+  return Math.round(sum / injectRecent.value.length)
+})
+const injectRecentPeak = computed(() =>
+  injectRecent.value.length ? Math.max(...injectRecent.value) : 0,
 )
 
 // v4.8.2：人格快捷切换 + 注入管线可视化
@@ -341,14 +528,55 @@ const onboardingAllDone = computed(
   () => onboardingDone.value === onboardingSteps.value.length,
 )
 const switchingPersona = ref('')
+const showInjectPreview = ref(false)
 const pipeline = computed(() => dash.value.inject?.pipeline || [])
+const injectBudget = computed(() => ({
+  total_budget: Number(dash.value.inject?.budget?.total_budget) || 0,
+  last_total_chars: Number(dash.value.inject?.budget?.last_total_chars) || 0,
+  last_system_chars: Number(dash.value.inject?.budget?.last_system_chars) || 0,
+  last_tail_chars: Number(dash.value.inject?.budget?.last_tail_chars) || 0,
+  trimmed_turns: Number(dash.value.inject?.budget?.trimmed_turns) || 0,
+  last_ts: Number(dash.value.inject?.budget?.last_ts) || 0,
+}))
+const injectBudgetPct = computed(() => {
+  const cap = injectBudget.value.total_budget
+  if (!cap) return 0
+  return Math.min(100, Math.round((injectBudget.value.last_total_chars / cap) * 100))
+})
+const injectSysPct = computed(() => {
+  const cap = injectBudget.value.total_budget
+  if (!cap) return 0
+  return Math.min(100, Math.round((injectBudget.value.last_system_chars / cap) * 1000) / 10)
+})
+const injectTailPct = computed(() => {
+  const cap = injectBudget.value.total_budget
+  if (!cap) return 0
+  const raw = Math.round((injectBudget.value.last_tail_chars / cap) * 1000) / 10
+  return Math.max(0, Math.min(100 - injectSysPct.value, raw))
+})
+
+const injectPreview = computed(() => dash.value.inject?.preview || [])
+async function copyInjectPreview() {
+  const text = injectPreview.value
+    .filter((s: any) => s && s.text)
+    .map((s: any) => `=== ${s.label || s.name} [${s.placement}] (${s.chars}字) ===\n${s.text}`)
+    .join('\n\n')
+  if (!text) return
+  try {
+    await navigator.clipboard.writeText(text)
+    message.success('已复制本轮注入全文')
+  } catch {
+    message.warning('剪贴板不可用，请手动选中复制')
+  }
+}
 const pipelineMax = computed(() =>
   Math.max(1, ...pipeline.value.map((p: any) => Number(p.last_chars) || 0)),
 )
 function pipeWidth(p: any): string {
   const n = Number(p.last_chars) || 0
   if (!n) return '0%'
-  return `${Math.max(3, Math.round((n / pipelineMax.value) * 100))}%`
+  const cap = Number(p.budget) > 0 ? Number(p.budget) : pipelineMax.value
+  return `${Math.min(100, Math.max(3, Math.round((n / cap) * 100)))}%`
 }
 function switchPersona(value: string) {
   if (!value || value === currentProfile.value) return
@@ -374,6 +602,11 @@ function switchPersona(value: string) {
   })
 }
 const cacheRecent = computed(() => (dash.value.cache?.recent || []).map((v: any) => !!v))
+const cacheRecentRate = computed(() => {
+  if (!cacheRecent.value.length) return Number(dash.value.cache?.hit_rate) || 0
+  const hits = cacheRecent.value.filter(Boolean).length
+  return Math.round((hits / cacheRecent.value.length) * 100)
+})
 
 const cards = computed(() => [
   {
@@ -474,6 +707,7 @@ const emotionScore = computed(() => {
 
 const MODE_LABELS: Record<string, string> = {
   custom: '按细分开关',
+  minimal: '极简',
   simple: '简化',
   standard: '标准',
   full: '完整',
@@ -482,6 +716,9 @@ const MODE_LABELS: Record<string, string> = {
   expressive: '明显',
   reserved: '克制',
   clingy: '黏人',
+  snappy: '快节奏',
+  natural: '自然',
+  unhurried: '慢热',
 }
 function modeLabel(v: unknown): string {
   const key = String(v || 'custom')
@@ -500,8 +737,6 @@ function fmtTime(ts: unknown): string {
 }
 
 async function load() {
-  // 审计修正：三个接口相互独立，任一失败（尤其新增的 corpus）不能拖垮整页；
-  // 用 allSettled 分别处理，语料失败时向导显示"读取失败"而不是误报"没有语料"。
   const [s, d, c] = await Promise.allSettled([
     apiGet('status'),
     apiGet('dashboard'),
@@ -551,80 +786,234 @@ onMounted(load)
 <style scoped>
 .hero {
   position: relative;
-  padding: 16px 0 10px;
-  /* v4.8.1 自检：光晕是右侧出血装饰，限制在本区块内避免页面横向溢出 */
+  padding: 26px 26px 22px;
+  min-height: 268px;
+  border-radius: var(--hz-radius-card);
+  background: var(--hz-card);
+  border: 1px solid var(--hz-gold-border);
+  box-shadow: var(--hz-shadow-card);
   overflow: hidden;
-}
-.hero-top {
-  position: relative;
   display: flex;
-  align-items: flex-start;
+  flex-direction: column;
   justify-content: space-between;
-  gap: 16px;
+}
+.hero-artwork {
+  position: absolute;
+  inset: 0;
+  background-size: cover;
+  background-position: right 6%;
+  background-repeat: no-repeat;
+  pointer-events: none;
+  z-index: 0;
+  transition: opacity 0.35s var(--hz-ease);
 }
 .hero-glow {
   position: absolute;
-  top: -130px;
-  right: -90px;
-  width: 560px;
-  height: 400px;
+  top: -110px;
+  right: -60px;
+  width: 460px;
+  height: 340px;
   border-radius: 50%;
   background: radial-gradient(
     closest-side,
-    rgba(164, 85, 43, 0.10),
-    rgba(107, 122, 69, 0.06) 55%,
+    var(--hz-pink-soft),
+    var(--hz-gold-soft) 58%,
     transparent 100%
   );
   animation: hz-breathe 8s ease-in-out infinite;
   pointer-events: none;
+  z-index: 0;
+}
+.hero-gear {
+  position: absolute;
+  pointer-events: none;
+  opacity: 0.14;
+  z-index: 0;
+}
+.hero-gear-lg {
+  right: 170px;
+  top: -36px;
+  width: 150px;
+  height: 150px;
+}
+.hero-standee {
+  position: absolute;
+  right: 26px;
+  bottom: -6px;
+  height: 280px;
+  width: auto;
+  object-fit: contain;
+  pointer-events: none;
+  z-index: 1;
+  filter: drop-shadow(0 8px 18px rgba(24, 42, 74, 0.18));
+  transition: transform 0.35s var(--hz-ease), opacity 0.3s var(--hz-ease);
+}
+@media (max-width: 860px) {
+  .hero-standee {
+    opacity: 0.24;
+    right: 6px;
+    height: 220px;
+  }
+}
+.hero.is-day-stage .hero-scrim {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    90deg,
+    rgba(247, 250, 255, 0.96) 0%,
+    rgba(244, 248, 255, 0.88) 46%,
+    rgba(244, 248, 255, 0.28) 68%,
+    rgba(244, 248, 255, 0.04) 100%
+  );
+  pointer-events: none;
+  z-index: 1;
+}
+.hero.is-night-stage .hero-scrim {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    90deg,
+    rgba(13, 18, 32, 0.96) 0%,
+    rgba(13, 18, 32, 0.86) 46%,
+    rgba(13, 18, 32, 0.26) 68%,
+    rgba(13, 18, 32, 0.06) 100%
+  );
+  pointer-events: none;
+  z-index: 1;
+}
+.hero-top {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+.hero-copy {
+  max-width: 58%;
+}
+@media (max-width: 860px) {
+  .hero-copy {
+    max-width: 100%;
+  }
+  .hero-artwork {
+    opacity: 0.34;
+    background-position: right top;
+  }
+}
+.hero-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+  margin-right: 220px;
+  background: var(--hz-nav-bg);
+  padding: 4px;
+  border-radius: 999px;
+  border: 1px solid var(--hz-hairline);
+  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
+}
+.hero.has-custom-banner .hero-actions {
+  margin-right: 0;
+}
+@media (max-width: 860px) {
+  .hero-actions {
+    margin-right: 0;
+  }
+}
+.hero-badges {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+.sk-stage-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 12px;
+  border-radius: 999px;
+  background: var(--hz-pink-soft);
+  border: 1px solid var(--hz-hairline);
+  color: var(--hz-pink);
+  font-size: 12px;
+  font-weight: 600;
+}
+.sk-pulse-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--hz-pink);
+  animation: hz-breathe 2.4s ease-in-out infinite;
+}
+.sk-gold-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: var(--hz-gold-soft);
+  border: 1px solid var(--hz-gold-border);
+  color: var(--hz-gold);
+  font-size: 11.5px;
+  font-weight: 500;
 }
 .hero-title,
 .hero-sub,
 .hero-chips {
   position: relative;
+  z-index: 2;
 }
 .hero-title {
   font-family: var(--hz-font-head);
-  font-size: 38px;
+  font-size: 34px;
   font-weight: 600;
-  letter-spacing: -0.02em;
-  line-height: 1.15;
+  letter-spacing: 0.01em;
+  line-height: 1.2;
   margin: 0;
   color: var(--hz-text);
 }
 .hero-sub {
-  font-size: 14.5px;
+  font-size: 13.5px;
   color: var(--hz-text-2);
-  margin: 8px 0 0;
-  max-width: 680px;
-  line-height: 1.6;
+  margin: 10px 0 0;
+  max-width: 540px;
+  line-height: 1.7;
 }
 .hero-chips {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
-  margin-top: 16px;
+  margin-top: 18px;
+  max-width: 68%;
+}
+@media (max-width: 860px) {
+  .hero-chips {
+    max-width: 100%;
+  }
 }
 .chip {
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  padding: 8px 16px;
+  padding: 6px 14px;
   border-radius: var(--hz-radius-pill);
-  background: var(--hz-card);
+  background: var(--hz-card-2);
   border: 1px solid var(--hz-hairline);
-  font-size: 13px;
+  font-size: 12.5px;
   color: var(--hz-text-2);
   transition: border-color 0.25s var(--hz-ease), color 0.25s var(--hz-ease);
 }
 .chip:hover {
-  border-color: rgba(164, 85, 43, 0.35);
+  border-color: var(--hz-gold-border);
   color: var(--hz-text);
 }
 .chip-warn {
-  border-color: rgba(152, 70, 31, 0.42);
-  color: var(--hz-pink);
-  background: var(--hz-pink-soft);
+  border-color: var(--hz-rose);
+  color: var(--hz-rose);
+  background: var(--hz-rose-soft);
 }
 .chip-link {
   text-decoration: none;
@@ -638,13 +1027,13 @@ onMounted(load)
   justify-content: space-between;
   gap: 12px;
   font-family: var(--hz-font-head);
-  font-size: 20px;
+  font-size: 19px;
   font-weight: 600;
   color: var(--hz-text);
 }
 .onb-progress {
   font-family: var(--hz-font-body, inherit);
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 500;
   color: var(--hz-text-3);
   border: 1px solid var(--hz-hairline);
@@ -653,9 +1042,9 @@ onMounted(load)
   white-space: nowrap;
 }
 .onb-progress.done {
-  color: var(--hz-green, #5d7a3a);
-  border-color: rgba(93, 122, 58, 0.35);
-  background: rgba(93, 122, 58, 0.08);
+  color: var(--hz-olive);
+  border-color: var(--hz-olive);
+  background: var(--hz-pink-soft);
 }
 .onb-steps {
   list-style: none;
@@ -687,7 +1076,7 @@ onMounted(load)
 .onb-step.done .onb-check {
   color: #fff;
   border-color: transparent;
-  background: var(--hz-green, #5d7a3a);
+  background: var(--hz-olive);
 }
 .onb-copy {
   flex: 1 1 auto;
@@ -716,7 +1105,7 @@ onMounted(load)
 .onb-badge {
   flex: 0 0 auto;
   font-size: 11.5px;
-  color: var(--hz-green, #5d7a3a);
+  color: var(--hz-olive);
   white-space: nowrap;
 }
 .onb-actions {
@@ -725,7 +1114,6 @@ onMounted(load)
   gap: 10px;
   flex-wrap: wrap;
 }
-/* v4.8.2：人格快捷切换 */
 .persona-hint {
   margin: 0 0 12px;
 }
@@ -740,11 +1128,118 @@ onMounted(load)
   font-size: 12.5px;
   color: var(--hz-text-2);
 }
-/* v4.8.2：注入管线构成 */
+
+/* 非对称 7:5 观测 Bento 区 */
+.obs-bento-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 7fr) minmax(0, 5fr);
+  gap: 16px;
+  align-items: stretch;
+}
+.obs-bento-main {
+  display: flex;
+  flex-direction: column;
+}
+.obs-bento-main :deep(.n-card__content) {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+}
+.obs-bento-side {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+.obs-compact-card {
+  flex: 1 1 auto;
+}
+.obs-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--hz-text-2);
+  background: var(--hz-card-2);
+  border: 1px solid var(--hz-hairline);
+  white-space: nowrap;
+}
+.obs-badge.is-good {
+  color: var(--hz-olive);
+  border-color: color-mix(in srgb, var(--hz-olive) 40%, transparent);
+  background: color-mix(in srgb, var(--hz-olive) 10%, transparent);
+}
+@media (max-width: 960px) {
+  .obs-bento-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* 极简双段总预算进度条 */
+.budget-meter {
+  margin-bottom: 16px;
+  padding: 10px 14px;
+  border-radius: 12px;
+  background: var(--hz-card-2);
+  border: 1px solid var(--hz-hairline);
+}
+.budget-track {
+  display: flex;
+  height: 8px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--hz-hairline);
+}
+.budget-seg {
+  display: block;
+  height: 100%;
+  transition: width 0.35s var(--hz-ease);
+}
+.budget-seg.is-sys {
+  background: var(--hz-pink-solid);
+}
+.budget-seg.is-tail {
+  background: var(--hz-gold);
+}
+.budget-legend {
+  margin-top: 8px;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+  color: var(--hz-text-3);
+}
+.budget-legend i {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  margin-right: 5px;
+  vertical-align: -1px;
+}
+.dot-sys {
+  background: var(--hz-pink-solid);
+}
+.dot-tail {
+  background: var(--hz-gold);
+}
+.dot-free {
+  background: var(--hz-hairline-strong);
+}
+.bm-ratio {
+  margin-left: auto;
+  font-family: var(--hz-mono);
+  color: var(--hz-text-2);
+}
+
+/* 注入管线构成 */
 .pipe-list {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 10px;
 }
 .pipe-row {
   display: flex;
@@ -756,25 +1251,102 @@ onMounted(load)
   font-size: 12.5px;
   color: var(--hz-text-2);
 }
+.pipe-place {
+  flex: 0 0 36px;
+  text-align: center;
+  font-size: 10.5px;
+  font-family: var(--hz-mono);
+  padding: 1px 4px;
+  border-radius: 4px;
+  border: 1px solid var(--hz-hairline);
+  color: var(--hz-text-3);
+}
+.pipe-place.is-sys {
+  color: var(--hz-pink);
+  border-color: var(--hz-hairline-strong);
+  background: var(--hz-pink-soft);
+}
+.pipe-place.is-tail {
+  color: var(--hz-gold);
+  border-color: var(--hz-gold-border);
+  background: var(--hz-gold-soft);
+}
 .pipe-track {
   flex: 1 1 auto;
-  height: 10px;
+  height: 8px;
   border-radius: 999px;
   background: var(--hz-card-2);
+  border: 1px solid var(--hz-hairline);
   overflow: hidden;
 }
 .pipe-fill {
   display: block;
   height: 100%;
   border-radius: inherit;
-  background: var(--hz-accent, #98461f);
+  background: var(--hz-pink-solid);
   transition: width 0.4s var(--hz-ease);
 }
+.pipe-fill.is-sys {
+  background: var(--hz-pink-solid);
+}
+.pipe-fill.is-tail {
+  background: var(--hz-gold);
+}
+.pipe-fill.is-trimmed {
+  background: var(--hz-rose);
+}
 .pipe-num {
-  flex: 0 0 58px;
+  flex: 0 0 118px;
   text-align: right;
   font-size: 12px;
   color: var(--hz-text-3);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.pipe-foot-hint {
+  margin-top: auto !important;
+  padding-top: 12px;
+}
+.preview-modal {
+  max-width: 780px;
+  width: 92vw;
+}
+.preview-meta {
+  margin: 0 0 12px;
+}
+.preview-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  max-height: 65vh;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+.preview-item {
+  border: 1px solid var(--hz-hairline);
+  border-radius: 10px;
+  padding: 10px 12px;
+  background: var(--hz-card-2);
+}
+.preview-item-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.preview-pre {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--hz-text-2);
+  font-family: var(--hz-mono);
+}
+.preview-empty-seg {
+  margin: 0;
+  font-size: 12px;
 }
 .chip .iconify {
   color: var(--hz-pink);
@@ -817,7 +1389,7 @@ onMounted(load)
 }
 .event-time {
   color: var(--hz-text-3);
-  font-family: var(--hz-mono, monospace);
+  font-family: var(--hz-mono);
   font-size: 12px;
 }
 .event-msg {

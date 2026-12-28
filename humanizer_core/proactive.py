@@ -1277,3 +1277,128 @@ def compute_next_delay_adaptive(
         scaled = min(scaled, cap)
     return max(scaled, MIN_DELAY_MINUTES)
 
+
+# ---------------------------------------------------------------------------
+# 主动消息防重复 / 去套路化（v4.3.14）
+# ---------------------------------------------------------------------------
+
+RECENT_SENT_MAX_PER_SESSION = 5
+_NORM_KEEP_RE = re.compile(r"[^\u4e00-\u9fffA-Za-z0-9]+")
+
+
+def parse_recent_sent(
+    data,
+    *,
+    max_per_session: int = RECENT_SENT_MAX_PER_SESSION,
+    max_text_chars: int = 100,
+) -> dict[str, list[dict]]:
+    """安全反序列化 proactive_state.json 的 recent_sent 字段。
+
+    每会话最多保留最新 max_per_session 条有效记录（每条 ``{"ts": float, "text": str}``）；
+    旧版文件无该字段或格式异常时静默返回空 dict。
+    """
+    if not isinstance(data, dict):
+        return {}
+    raw = data.get("recent_sent")
+    if not isinstance(raw, dict):
+        return {}
+    limit = max(1, int(max_per_session or RECENT_SENT_MAX_PER_SESSION))
+    out: dict[str, list[dict]] = {}
+    for umo, rows in raw.items():
+        u = str(umo or "").strip()
+        if not u or not isinstance(rows, list):
+            continue
+        cleaned: list[dict] = []
+        for item in rows:
+            if not isinstance(item, dict):
+                continue
+            text = " ".join(str(item.get("text") or "").split()).strip()
+            if not text:
+                continue
+            ts = _finite_number(item.get("ts"))
+            cleaned.append(
+                {
+                    "ts": float(ts) if ts is not None and ts > 0 else 0.0,
+                    "text": text[:max_text_chars],
+                }
+            )
+        if cleaned:
+            cleaned.sort(key=lambda x: x["ts"])
+            out[u] = cleaned[-limit:]
+    return out
+
+
+def build_recent_proactive_avoid_block(
+    recent_items: list[dict] | None,
+    *,
+    max_items: int = 4,
+    max_chars: int = 50,
+) -> str:
+    """构造「避免重复上次开场与套路」提示词块；无近期记录时返回空串。"""
+    if not recent_items:
+        return ""
+    lines: list[str] = []
+    for item in list(recent_items)[-max(1, int(max_items or 4)) :]:
+        raw = item.get("text", "") if isinstance(item, dict) else str(item or "")
+        safe = _sanitize_quote(str(raw))[:max_chars].strip()
+        if safe:
+            lines.append(f"- {safe}")
+    if not lines:
+        return ""
+    return (
+        "\n\n【避免重复上次的开场与套路】你最近几次主动发给对方的消息如下：\n"
+        + "\n".join(lines)
+        + "\n本次务必换一个完全不同的开场词、句式结构和切入角度，"
+        "不要套用相同模板（如反复「刚做了某事……你那边呢」），也不要重复刚才提过的日常动作或问法。"
+    )
+
+
+def _normalize_for_repeat(text: str) -> str:
+    return _NORM_KEEP_RE.sub("", str(text or "").lower())
+
+
+def _char_bigrams(s: str) -> set[str]:
+    if len(s) < 2:
+        return {s} if s else set()
+    return {s[i : i + 2] for i in range(len(s) - 1)}
+
+
+def is_repetitive_proactive(
+    candidate: str,
+    recent_items: list[dict] | None,
+    *,
+    threshold: float = 0.65,
+) -> tuple[bool, str]:
+    """发送前轻度防重检查：判断候选主动消息是否与近期已发主动消息高度雷同。
+
+    返回 ``(是否重复, 命中的旧消息摘要)``。
+    判定规则保守克制，只拦明显复读/换汤不换药：
+    - 归一化（去标点空白）后完全一致；
+    - 长度 ≥ 6 时：字符 2-gram Jaccard ≥ threshold（默认 0.65），
+      或前 6 字完全撞车且 2-gram Jaccard ≥ 0.42。
+    """
+    cand_norm = _normalize_for_repeat(candidate)
+    if not cand_norm or not recent_items:
+        return False, ""
+    cand_bg = _char_bigrams(cand_norm)
+    for item in reversed(list(recent_items)):
+        raw = item.get("text", "") if isinstance(item, dict) else str(item or "")
+        prev_norm = _normalize_for_repeat(raw)
+        if not prev_norm:
+            continue
+        if cand_norm == prev_norm:
+            return True, str(raw)[:40]
+        if len(cand_norm) < 6 or len(prev_norm) < 6:
+            continue
+        prev_bg = _char_bigrams(prev_norm)
+        union = cand_bg | prev_bg
+        if not union:
+            continue
+        jaccard = len(cand_bg & prev_bg) / len(union)
+        if jaccard >= threshold:
+            return True, str(raw)[:40]
+        if cand_norm[:6] == prev_norm[:6] and jaccard >= 0.42:
+            return True, str(raw)[:40]
+    return False, ""
+
+

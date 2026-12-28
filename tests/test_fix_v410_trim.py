@@ -78,7 +78,7 @@ class TestTrimmedFeatures(unittest.TestCase):
             "配置分组应为 7 组（成长档案已移除）",
         )
         total = sum(len(v.get("items") or {}) for v in d.values())
-        self.assertEqual(total, 109, f"精简后配置键应为 109，实际 {total}")
+        self.assertEqual(total, 110, f"配置键应为 110（含 typing_preset），实际 {total}")
         hum = d["humanize"]["items"]
         self.assertEqual(set(hum), {"enabled", "remove_emoji", "min_length", "debug"})
         pro = d["proactive"]["items"]

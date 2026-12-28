@@ -76,68 +76,78 @@
               <span class="group-count">{{ Object.keys(visibleItems(gname)).length }} / {{ itemCount(group) }} 项<template v-if="simpleView && !search.trim()">（简单视图）</template></span>
             </div>
 
-            <div class="cfg-grid">
-              <div
-                v-for="(meta, key) in visibleItems(gname)"
-                :key="key"
-                class="cfg-item"
-                :class="{ wide: meta.kind === 'textarea' || meta.kind === 'tags' }"
-              >
-                <div class="cfg-item-head">
-                  <span class="cfg-label">{{ meta.label || key }}</span>
-                  <n-tooltip
-                    v-if="meta.hint"
-                    trigger="hover"
-                    placement="top-start"
-                    style="max-width: 420px"
-                  >
-                    <template #trigger>
-                      <Icon icon="lucide:circle-help" class="lbl-info" />
-                    </template>
-                    <span class="tip-text">{{ meta.hint }}</span>
-                  </n-tooltip>
-                  <span class="cfg-key" :title="key">{{ key }}</span>
-                </div>
+            <div
+              v-for="sec in visibleSections(gname)"
+              :key="sec.title || 'default'"
+              class="cfg-section"
+            >
+              <div v-if="sec.title" class="cfg-subhead">
+                <span class="cfg-subhead-title">{{ sec.title }}</span>
+                <span class="cfg-subhead-count">{{ Object.keys(sec.items).length }} 项</span>
+              </div>
+              <div class="cfg-grid">
+                <div
+                  v-for="(meta, key) in sec.items"
+                  :key="key"
+                  class="cfg-item"
+                  :class="{ wide: meta.kind === 'textarea' || meta.kind === 'tags' }"
+                >
+                  <div class="cfg-item-head">
+                    <span class="cfg-label">{{ meta.label || key }}</span>
+                    <n-tooltip
+                      v-if="meta.hint"
+                      trigger="hover"
+                      placement="top-start"
+                      style="max-width: 420px"
+                    >
+                      <template #trigger>
+                        <Icon icon="lucide:circle-help" class="lbl-info" />
+                      </template>
+                      <span class="tip-text">{{ meta.hint }}</span>
+                    </n-tooltip>
+                    <span class="cfg-key" :title="key">{{ key }}</span>
+                  </div>
 
-                <div class="cfg-item-ctl">
-                  <template v-if="meta.kind === 'switch'">
-                    <n-switch v-model:value="draft[gname][key]" />
-                    <span class="switch-state">
-                      {{ draft[gname][key] ? '已开启' : '已关闭' }}
-                    </span>
-                  </template>
-                  <n-input-number
-                    v-else-if="meta.kind === 'number'"
-                    v-model:value="draft[gname][key]"
-                    :min="meta.min"
-                    :max="meta.max"
-                    :precision="meta.integer ? 0 : undefined"
-                    class="ctl-number"
-                  />
-                  <n-select
-                    v-else-if="meta.kind === 'select'"
-                    :value="draft[gname][key] || null"
-                    :options="selOpts(gname, key)"
-                    :clearable="meta.clearable !== false"
-                    filterable
-                    placeholder="默认 / 自动"
-                    @update:value="(v: any) => (draft[gname][key] = v == null ? '' : String(v))"
-                  />
-                  <n-dynamic-tags
-                    v-else-if="meta.kind === 'tags'"
-                    v-model:value="draft[gname][key]"
-                  />
-                  <n-input
-                    v-else-if="meta.kind === 'textarea'"
-                    v-model:value="draft[gname][key]"
-                    type="textarea"
-                    :autosize="{ minRows: 3, maxRows: 8 }"
-                  />
-                  <n-input
-                    v-else
-                    v-model:value="draft[gname][key]"
-                    placeholder=""
-                  />
+                  <div class="cfg-item-ctl">
+                    <template v-if="meta.kind === 'switch'">
+                      <n-switch v-model:value="draft[gname][key]" />
+                      <span class="switch-state">
+                        {{ draft[gname][key] ? '已开启' : '已关闭' }}
+                      </span>
+                    </template>
+                    <n-input-number
+                      v-else-if="meta.kind === 'number'"
+                      v-model:value="draft[gname][key]"
+                      :min="meta.min"
+                      :max="meta.max"
+                      :precision="meta.integer ? 0 : undefined"
+                      class="ctl-number"
+                    />
+                    <n-select
+                      v-else-if="meta.kind === 'select'"
+                      :value="draft[gname][key] || null"
+                      :options="selOpts(gname, key)"
+                      :clearable="meta.clearable !== false"
+                      filterable
+                      placeholder="默认 / 自动"
+                      @update:value="(v: any) => (draft[gname][key] = v == null ? '' : String(v))"
+                    />
+                    <n-dynamic-tags
+                      v-else-if="meta.kind === 'tags'"
+                      v-model:value="draft[gname][key]"
+                    />
+                    <n-input
+                      v-else-if="meta.kind === 'textarea'"
+                      v-model:value="draft[gname][key]"
+                      type="textarea"
+                      :autosize="{ minRows: 3, maxRows: 8 }"
+                    />
+                    <n-input
+                      v-else
+                      v-model:value="draft[gname][key]"
+                      placeholder=""
+                    />
+                  </div>
                 </div>
               </div>
             </div>
@@ -234,6 +244,7 @@ const GROUP_HINTS: Record<string, string> = {
 // v4.8.1 自检：中文优先（旧版英文前缀对普通用户是噪音）。
 const OPTION_LABELS: Record<string, string> = {
   custom: '自定义（按细分开关）',
+  minimal: '极简（仅沉默时长）',
   simple: '简化',
   standard: '标准',
   full: '完整',
@@ -244,6 +255,8 @@ const OPTION_LABELS: Record<string, string> = {
   clingy: '黏人',
   natural: '自然',
   work: '工作',
+  snappy: '快节奏（秒回感）',
+  unhurried: '慢热从容',
   mixed: '智能 / 混选（默认）',
   coarse: '粗略分档',
   precise: '精确到分钟',
@@ -466,8 +479,64 @@ const SIMPLE_KEYS: Record<string, string[]> = {
   humanize: ['enabled', 'remove_emoji'],
   time: ['awareness_mode', 'enable_gap', 'gap_threshold_minutes', 'enable_life'],
   emotion: ['emotion_enable', 'emotion_mode', 'emotion_cold_war'],
-  proactive: ['proactive_preset', 'enable_proactive', 'proactive_quiet_hours', 'proactive_active_hours'],
-  typing: ['enable', 'delay_min', 'delay_max', 'debounce_enable', 'presence_enable'],
+  proactive: ['proactive_preset', 'enable_proactive', 'silence_after_minutes', 'proactive_quiet_hours', 'proactive_active_hours', 'proactive_topic_mode'],
+  typing: ['enable', 'delay_min', 'delay_max', 'typing_preset', 'debounce_enable', 'presence_enable'],
+}
+
+// v4.3.14：专家视图子分区，避免大分组 20+ 项平铺难以查找（未列出的键自动归入末组）。
+const EXPERT_SUBSECTIONS: Record<string, { title: string; keys: string[] }[]> = {
+  style: [
+    { title: '风格档案与提炼', keys: ['enabled', 'active_style', 'active_style_autofallback', 'auto_build_default', 'auto_extract_on_upload', 'rebuild_style', 'extract_model', 'extract_timeout'] },
+    { title: '向量检索与缓存', keys: ['enable_retrieval', 'create_kb', 'embedding_provider_id', 'retrieve_top_k', 'rerank_provider_id', 'rerank_candidates', 'retrieval_timeout', 'retrieve_cache_enable', 'retrieve_cache_ttl', 'retrieve_cache_size'] },
+    { title: '规则质检与语言镜像', keys: ['rules_enable', 'qc_enable', 'lang_mirror_enable', 'lang_mirror_min_msgs', 'lang_mirror_topk', 'lang_mirror_profanity_filter', 'debug'] },
+  ],
+  time: [
+    { title: '档位与沉默时长感知', keys: ['awareness_mode', 'enable_gap', 'gap_threshold_minutes', 'gap_granularity', 'include_last_chat', 'debug'] },
+    { title: '活跃节律与历法', keys: ['rhythm_enable', 'rhythm_hot_ratio', 'rhythm_cold_ratio', 'continuity_inject', 'include_calendar', 'calendar_sensitive_guard', 'calendar_sensitive_extra'] },
+    { title: '虚拟日程与心情', keys: ['enable_life', 'enable_llm_timeline', 'schedule', 'fallback_doing', 'day_note', 'mood_enabled', 'mood_pool', 'prompt_template', 'life_extract_model'] },
+  ],
+  proactive: [
+    { title: '触发节奏与时段窗口', keys: ['proactive_preset', 'enable_proactive', 'proactive_track_groups', 'proactive_session_allowlist', 'silence_after_minutes', 'silence_fluctuation_minutes', 'proactive_quiet_hours', 'proactive_quiet_grace_minutes', 'proactive_active_hours'] },
+    { title: '话题、提示词与语气', keys: ['proactive_topic_mode', 'proactive_topic_weights', 'proactive_topic_pool', 'proactive_topic_repeat_cooldown_days', 'proactive_prompt', 'proactive_pout_on_unanswered', 'proactive_late_threshold_minutes'] },
+    { title: '轻追问、防打扰与保护', keys: ['proactive_max_unanswered', 'proactive_silence_scale_enable', 'proactive_silence_scale_step', 'proactive_silence_scale_cap_minutes', 'proactive_followup_enable', 'proactive_followup_prob', 'proactive_followup_delay_min_minutes', 'proactive_followup_delay_max_minutes', 'proactive_followup_max_unanswered', 'proactive_timeout', 'proactive_regen_guard'] },
+  ],
+  typing: [
+    { title: '节奏预设与打字延迟', keys: ['typing_preset', 'enable', 'delay_min', 'delay_max', 'presence_enable', 'presence_interval', 'presence_max_seconds'] },
+    { title: '消息防抖与合并', keys: ['debounce_enable', 'debounce_time', 'enable_adaptive_debounce', 'adaptive_min_wait', 'adaptive_max_wait', 'adaptive_max_total_wait', 'adaptive_short_message_threshold', 'max_session_wait', 'command_prefixes', 'merge_separator', 'enable_recall_filter', 'enable_typing_detection', 'max_typing_wait'] },
+    { title: '防重与发送纪律', keys: ['suppress_text_after_voice', 'dedupe_rewrite', 'dedupe_rewrite_threshold', 'send_discipline_enabled', 'send_discipline_debug'] },
+  ],
+}
+
+function visibleSections(gname: string): { title: string; items: Record<string, any> }[] {
+  const items = visibleItems(gname)
+  const keys = Object.keys(items)
+  if (!keys.length) return []
+  const defs = EXPERT_SUBSECTIONS[gname]
+  if (simpleView.value || search.value.trim() || !defs) {
+    return [{ title: '', items }]
+  }
+  const sections: { title: string; items: Record<string, any> }[] = []
+  const used = new Set<string>()
+  for (const def of defs) {
+    const bucket: Record<string, any> = {}
+    for (const k of def.keys) {
+      if (items[k]) {
+        bucket[k] = items[k]
+        used.add(k)
+      }
+    }
+    if (Object.keys(bucket).length) {
+      sections.push({ title: def.title, items: bucket })
+    }
+  }
+  const rest: Record<string, any> = {}
+  for (const k of keys) {
+    if (!used.has(k)) rest[k] = items[k]
+  }
+  if (Object.keys(rest).length) {
+    sections.push({ title: '其他设置', items: rest })
+  }
+  return sections
 }
 const SIMPLE_VIEW_KEY = 'humanizer-config-simple'
 const simpleView = ref(true)
@@ -571,7 +640,7 @@ async function load() {
       }
       draft[g] = {}
       // 档位键置顶（否则按配置文件键序常落在分组末尾，不易发现）
-      const MODE_KEYS = new Set(['awareness_mode', 'emotion_mode', 'proactive_preset'])
+      const MODE_KEYS = new Set(['awareness_mode', 'emotion_mode', 'proactive_preset', 'typing_preset'])
       const valueKeys = Object.keys(values)
       const orderedKeys = [
         ...valueKeys.filter(k => MODE_KEYS.has(k)),
@@ -750,7 +819,7 @@ onBeforeUnmount(() => {
   padding: 2px 10px;
   border: 1px solid var(--hz-hairline);
   border-radius: 9999px;
-  background: rgba(76, 54, 30, 0.06);
+  background: var(--hz-pink-soft);
   font-size: 12px;
   color: var(--hz-text-3);
   font-variant-numeric: tabular-nums;
@@ -774,7 +843,7 @@ onBeforeUnmount(() => {
   transition: border-color 0.2s var(--hz-ease), background 0.2s var(--hz-ease);
 }
 .cfg-item:hover {
-  border-color: rgba(164, 85, 43, 0.30);
+  border-color: var(--hz-gold-border);
 }
 .cfg-item.wide {
   grid-column: 1 / -1;
@@ -889,6 +958,26 @@ onBeforeUnmount(() => {
 .cfg-empty {
   margin-top: 12px;
   opacity: 0.7;
+}
+.cfg-section + .cfg-section {
+  margin-top: 22px;
+}
+.cfg-subhead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-bottom: 6px;
+  margin-bottom: 12px;
+  border-bottom: 1px dashed var(--hz-hairline);
+}
+.cfg-subhead-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--hz-text-2);
+}
+.cfg-subhead-count {
+  font-size: 11.5px;
+  color: var(--hz-text-3);
 }
 /* v4.4.0：导入配置的隐藏文件选择器 */
 .hidden-file {

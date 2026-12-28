@@ -654,19 +654,26 @@ class TestWiringContracts:
         assert 'fu["due_ts"]' in followup_seg
 
     def test_s3_apply_warning_line(self):
-        src = _func_src("style_learn")
+        # v4.3.14：style_learn 实现下沉 services/style_commands.py。
+        svc_src = (
+            Path(__file__).resolve().parent.parent / "services" / "style_commands.py"
+        ).read_text(encoding="utf-8")
         assert (
             "提示：学到的语料会作为风格示例用于所有会话（含群聊），请确认内容可公开。"
-            in src
+            in svc_src
         )
 
     def test_daily_loop_guards_double_generation(self):
-        src = _func_src("_life_daily_loop")
-        assert "self._life_generating" in src
-        assert "self._life_gen_tasks.get(date)" in src
+        # v4.3.14：日更循环实现下沉 services/life_timeline.py。
+        svc_src = (
+            Path(__file__).resolve().parent.parent / "services" / "life_timeline.py"
+        ).read_text(encoding="utf-8")
+        assert "plugin._life_generating" in svc_src
+        assert "plugin._life_gen_tasks.get(date)" in svc_src
         # 守卫必须在 await 生成之前
-        assert src.find("self._life_generating") < src.find(
-            "await self._generate_life_async(now, date)"
+        loop_seg = svc_src.split("async def life_daily_loop")[1]
+        assert loop_seg.find("plugin._life_generating") < loop_seg.find(
+            "await plugin._generate_life_async(now, date)"
         )
 
     def test_f1_stash_wiring(self):

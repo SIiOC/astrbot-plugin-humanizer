@@ -1,4 +1,27 @@
-﻿# v4.3.13（2026-12-27 · 功能精简重构、内置真人口语重构与控制台升级）
+﻿# v4.4.0（2026-12-28 · 提示词预算治理、主动防复读、服务拆分与双面剧场控制台）
+
+## 变更
+- **提示词总预算护栏与单轮注入全文观测**：
+  - `humanizer_core/inject_pipeline.py` 新增 `TOTAL_INJECT_BUDGET = 4500` 与 `apply_turn_budget`，在单项预算之外提供整轮总预算护栏，超限时按优先级安全裁剪并保留围栏标签。
+  - `humanizer_core/metrics.py` 与 `web_api.py` 暴露单轮实际注入明细预览（`inject_last_preview`）与统计页 QC 汇总指标（`qc_summary`），控制台可直接点击「查看本轮注入全文」核查每段实际落位与裁剪情况。
+- **主动聊天防复读与近期话题避重**：
+  - `services/proactive_state.py`、`humanizer_core/proactive.py`、`humanizer_core/proactive_prompt.py` 新增近期已发主动消息持久化（`recent_sent`），生成前自动注入避重提示，发送前通过 Jaccard 相似度拦截重复问候。
+- **档位与预设体验补齐**：
+  - `humanizer_core/presets.py` 与 `_conf_schema.json` 新增极简时间档（`TIME_MODES["minimal"]`）与打字节奏预设（`TYPING_PRESETS`），规模更新为 **7 组 110 键**。
+- **`main.py` 渐进式服务模块拆分**：
+  - 抽离 `services/life_timeline.py`、`services/proactive_delivery.py`、`services/style_commands.py`，核心入口文件瘦身且保持所有命令、钩子与 Web 路由 100% 向后兼容。
+- **Web 控制台全面重构（丰川祥子 / Oblivionis 双面剧场主题）**：
+  - **日夜双主题 + 双视觉密度**：白昼琴房（晴瓷冰蓝 + 香槟金）⇄ 月夜剧场（Oblivionis 深蓝天鹅绒 + 镀金角线），全量满足 WCAG AA `≥ 4.5:1` 对比度回归；支持「满浓度 / 雅致安静」一键切换。
+  - **玻璃侧边栏与快捷跳转**：桌面端左侧常驻玻璃导航栏（`< 1080px` 自动收折为顶栏），新增 `Ctrl+K` 快捷页面跳转。
+  - **7:5 非对称观测 Bento 区**：总览页左侧「本轮注入构成」展示 8px 双段总预算光轨（System 瓷蓝 + Tail 香槟金）与按单项上限真实比例渲染的双色进度条；右侧上下叠放单调三次样条 SVG 平滑面积折线图（含均值虚线、峰值/均值徽标与悬停精确字数）及固定比例胶囊灯珠列（含命中率徽标）。
+  - **风格画廊抽屉与统计高亮卡**：语料与风格页升级为曲谱卡片画廊 + 侧滑详情抽屉；统计页顶部新增 3 项关键比率高亮卡（质检命中率 / 主动发送成功率 / 打字延迟自然覆盖）。
+  - **本地自定义图源与八音盒彩蛋**：剧场装饰弹窗支持 4 槽位自由换图（白昼横幅 / 月夜横幅 / 侧边栏头像 / 看板壁纸，存浏览器本地）与本地原曲音频导入（IndexedDB），内置 B 大调 6/8 拍《春日影》四遍完整前奏与《月光奏鸣曲》琶音 Web Audio 合成彩蛋。
+- 规模：配置 **7 组 110 键** / 命令 **15 条** / Web 路由 **20 条** / 控制台 **7 页** / 注入管线 **7 级**。
+
+## 验证
+- 新增 `tests/test_v4314_{prompt_budget_observability,proactive_antirepeat,presets_and_config,extracted_services}.py`，全量 pytest、Vite 生产构建、`pre_release_scan.py`（0 处可疑内容）与 Playwright 日夜双模式实拍（`JS_ERRORS = 0`）全部通过。
+
+# v4.3.13（2026-12-27 · 功能精简重构、内置真人口语重构与控制台升级）
 
 ## 变更
 - **移除低效/重叠功能**：

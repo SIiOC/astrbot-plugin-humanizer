@@ -163,11 +163,17 @@ from humanizer_core.presets import (
     PROFILE_LABELS,
     PROACTIVE_PRESETS,
     TIME_MODES,
+    TYPING_PRESETS,
     preset_value,
     profile_mode,
     profile_value,
 )
-from humanizer_core.inject_pipeline import INJECTORS
+from humanizer_core.inject_pipeline import (
+    INJECTORS,
+    MAX_CHARS_BY_NAME,
+    TOTAL_INJECT_BUDGET,
+    apply_turn_budget,
+)
 from humanizer_core.retrieve_cache import RetrieveCache
 from humanizer_core.task_registry import TaskRegistry
 from humanizer_core.state import (
@@ -205,6 +211,7 @@ from humanizer_core.time_flow import (
 )
 from humanizer_core.proactive import (
     ProactiveInFlightGuard,
+    build_recent_proactive_avoid_block,
     build_topic_block,
     build_proactive_prompt,
     current_time_block,
@@ -213,6 +220,7 @@ from humanizer_core.proactive import (
     in_active_window,
     in_quiet,
     is_plausible_greeting,
+    is_repetitive_proactive,
     looks_like_model_error,
     next_active_start,
     next_quiet_end,
@@ -284,6 +292,9 @@ from style_core.retrieve import (
 from services.kb_service import KBPorts, KBService
 from services.lang_service import LangMirrorState
 from services.proactive_state import ProactiveState
+from services import life_timeline as _life_timeline_svc
+from services import proactive_delivery as _proactive_delivery_svc
+from services import style_commands as _style_commands_svc
 
 # 尝试导入官方 Agent Pipeline API（用于主动消息走完整管线，使其他插件的
 # on_llm_request 上下文注入对主动消息生效）。
@@ -954,15 +965,31 @@ class HumanizerPlugin(Star):
 
     _DEBOUNCE_KEY_MAP = {"enable": "debounce_enable"}
 
+    def _typing_preset_override(self, mapped_key: str):
+        """发送节奏预设覆盖查询（v4.3.14）：custom 档返回 None，回落细分配置。"""
+        if mapped_key == "typing_preset":
+            return None
+        mode = self._group("typing", "typing_preset", "custom")
+        return preset_value(TYPING_PRESETS, mode, mapped_key)
+
     def _d(self, key: str, default=None):
         """读取"消息防抖"配置（v3.8.1 起并入「发送」分组，键自动映射）。"""
-        return self._group("typing", self._DEBOUNCE_KEY_MAP.get(key, key), default)
+        mapped = self._DEBOUNCE_KEY_MAP.get(key, key)
+        override = self._typing_preset_override(mapped)
+        if override is not None:
+            return override
+        return self._group("typing", mapped, default)
 
     def _d_num(self, key: str, default, cast=float):
         """读取防抖数值配置（v3.9.5：与 _d 同读 typing 组）。"""
-        return self._group_num(
-            "typing", self._DEBOUNCE_KEY_MAP.get(key, key), default, cast
-        )
+        mapped = self._DEBOUNCE_KEY_MAP.get(key, key)
+        override = self._typing_preset_override(mapped)
+        if override is not None:
+            try:
+                return cast(override)
+            except (TypeError, ValueError):
+                pass
+        return self._group_num("typing", mapped, default, cast)
 
     _NO_INPUT_STATUS_PLATFORMS = ("aiocqhttp", "qq_official", "qq_official_webhook")
 
@@ -1030,7 +1057,10 @@ class HumanizerPlugin(Star):
 
     def _life(self, key: str, default=None):
         """读取"一天状态"配置（v3.8.1 起并入「感知」分组，键自动映射）。"""
-        return self._group("time", self._LIFE_KEY_MAP.get(key, key), default)
+        mapped = self._LIFE_KEY_MAP.get(key, key)
+        if mapped == "enable_life":
+            return self._time_flag("enable_life", bool(default))
+        return self._group("time", mapped, default)
 
     def _time(self, key: str, default=None):
         """读取"时间流动"分组的配置值（v3.0）。"""
@@ -1324,8 +1354,17 @@ class HumanizerPlugin(Star):
             self._bump_stats("qc_hits")
             # v4.3.0：规则级计数（区分「1 条消息中 3 条规则」与「3 条消息各中 1 条」）
             self._bump_stats("qc_rule_hits", len(violated))
+            metrics = getattr(self, "_metrics", None)
+            if metrics is not None and hasattr(metrics, "record_qc_hits"):
+                metrics.record_qc_hits(violated, text)
+            hit_names = "、".join(
+                str(r.get("name") or r.get("id") or "")
+                for r in violated[:3]
+                if isinstance(r, dict)
+            )
+            suffix = f"（{hit_names}{'…' if len(violated) > 3 else ''}）" if hit_names else ""
             logger.info(
-                f"[Humanizer] 规则质检命中 {len(violated)} 条（仅记录，不改写）"
+                f"[Humanizer] 规则质检命中 {len(violated)} 条{suffix}（仅记录，不改写）"
             )
         except Exception as e:  # noqa: BLE001
             logger.debug(f"[Humanizer] 规则质检异常(放行): {e}")
@@ -2416,9 +2455,15 @@ class HumanizerPlugin(Star):
                 time.time(),
                 self._p_int("proactive_late_threshold_minutes", 15),
             )
+            # v4.3.14：带入该会话最近 4 条已发主动消息摘要，避免开场词与句式套路化
+            recent_fn = getattr(self, "_recent_proactive_for", None)
+            recent_avoid_block = build_recent_proactive_avoid_block(
+                recent_fn(umo, limit=4) if callable(recent_fn) else []
+            )
             prompt = assemble_prompt(
                 prompt,
                 topic_block=topic_block,
+                recent_avoid_block=recent_avoid_block,
                 emotion_block_text=emotion_text,
                 late_block_text=late_text,
             )
@@ -2485,6 +2530,20 @@ class HumanizerPlugin(Star):
                             )
                             self._bump_stats("proactive_greeting_rejected")
                             return False
+                        dup_fn = getattr(self, "_is_proactive_duplicate", None)
+                        _dup_hit, _dup_prev = (
+                            dup_fn(umo, response_text)
+                            if callable(dup_fn)
+                            else (False, "")
+                        )
+                        if _dup_hit:
+                            logger.warning(
+                                f"[Humanizer] 主动消息与近期已发高度重复"
+                                f"(近似:{_dup_prev!r})，放弃发送({umo}): "
+                                f"{response_text[:50]!r}"
+                            )
+                            self._bump_stats("proactive_greeting_rejected")
+                            return False
                         # v4.1.9：与轻量回退路径共用同一去痕入口，保证主动消息
                         # 是否清理只取决于润色开关/最小长度，而不取决于走哪条路径
                         response_text = self._humanize_proactive_text(response_text)
@@ -2501,6 +2560,9 @@ class HumanizerPlugin(Star):
                             await self._save_proactive_history(
                                 umo, response_text, conversation
                             )
+                            _rec_sent = getattr(self, "_record_proactive_sent", None)
+                            if callable(_rec_sent):
+                                _rec_sent(umo, response_text)
                             if cold_war_stage_sent:
                                 self._bump_unanswered(
                                     umo,
@@ -2520,6 +2582,9 @@ class HumanizerPlugin(Star):
                             await self._save_proactive_history(
                                 umo, response_text, conversation
                             )
+                            _rec_sent = getattr(self, "_record_proactive_sent", None)
+                            if callable(_rec_sent):
+                                _rec_sent(umo, response_text)
                             if cold_war_stage_sent:
                                 self._bump_unanswered(
                                     umo,
@@ -2558,6 +2623,9 @@ class HumanizerPlugin(Star):
                             await self._save_proactive_history(
                                 umo, response_text, conversation
                             )
+                            _rec_sent = getattr(self, "_record_proactive_sent", None)
+                            if callable(_rec_sent):
+                                _rec_sent(umo, response_text)
                             if cold_war_stage_sent:
                                 self._bump_unanswered(
                                     umo,
@@ -2737,6 +2805,18 @@ class HumanizerPlugin(Star):
                     f"{text[:50]!r}"
                 )
                 return False
+            dup_fn = getattr(self, "_is_proactive_duplicate", None)
+            _dup_hit, _dup_prev = (
+                dup_fn(umo, text) if callable(dup_fn) else (False, "")
+            )
+            if _dup_hit:
+                self._bump_stats("proactive_greeting_rejected")
+                logger.warning(
+                    f"[Humanizer] 主动消息与近期已发高度重复"
+                    f"(近似:{_dup_prev!r})，放弃发送({umo}): "
+                    f"{text[:50]!r}"
+                )
+                return False
             # v4.1.9：与 pipeline 路径共用同一去痕入口（此前此处无条件清理，
             # 不理会 humanize.enabled / min_length）
             cleaned = self._humanize_proactive_text(text)
@@ -2750,6 +2830,9 @@ class HumanizerPlugin(Star):
             if ok:
                 # 确认发送成功后写回历史（保持上下文连续）
                 await self._save_proactive_history(umo, cleaned)
+                _rec_sent = getattr(self, "_record_proactive_sent", None)
+                if callable(_rec_sent):
+                    _rec_sent(umo, cleaned)
                 if cold_war_stage_sent:
                     self._bump_unanswered(
                         umo,
@@ -2829,6 +2912,36 @@ class HumanizerPlugin(Star):
             self._state_dirty = True
         self._proactive_state.feed_sulky(umo)
 
+    def _recent_proactive_for(self, umo: str, limit: int = 4) -> list[dict]:
+        """安全读取某会话最近已发主动消息（半初始化桩返回空列表）。"""
+        state = getattr(self, "_proactive_state", None)
+        fn = getattr(state, "recent_sent_for", None)
+        if callable(fn):
+            try:
+                return fn(umo, limit=limit)
+            except Exception:  # noqa: BLE001
+                return []
+        return []
+
+    def _is_proactive_duplicate(self, umo: str, text: str) -> tuple[bool, str]:
+        """发送前轻度防重检查：判断是否与近期已发主动消息高度雷同。"""
+        try:
+            recent = self._recent_proactive_for(umo, limit=5)
+            return is_repetitive_proactive(text, recent)
+        except Exception:  # noqa: BLE001
+            return False, ""
+
+    def _record_proactive_sent(self, umo: str, text: str) -> None:
+        """确认发送成功后记录近期已发主动消息，用于后续防套路化与防复读。"""
+        state = getattr(self, "_proactive_state", None)
+        fn = getattr(state, "record_sent", None)
+        if callable(fn):
+            try:
+                fn(umo, text)
+                self._state_dirty = True
+            except Exception:  # noqa: BLE001
+                pass
+
     async def _build_topic_block(self, umo: str) -> tuple[str, str]:
         """v3.9.0 话题来源选择：返回 (追加指令块, 来源标签)。
 
@@ -2898,296 +3011,10 @@ class HumanizerPlugin(Star):
         *,
         run_state: dict | None = None,
     ) -> tuple[str | None, object | None, object | None]:
-        """通过 AgentWakeupEvent/CronMessageEvent + build_main_agent 走完整 Agent Pipeline 生成主动回复。
-
-        兼容两代宿主：
-        - AstrBot v4.30+：`astr_agent_runtime.main_agent.build_main_agent` +
-          `AgentWakeupEvent`，通过 `call_request_hook=True` 在 runner.reset 前自动派发
-          `OnLLMRequestEvent`，并脱离原生 `ConversationEventWriter` 防止未质检/未发送的
-          主动草稿提前落库（确认发送后再由 `_save_proactive_history` 统一写回）；
-        - AstrBot ≤4.29：`astr_main_agent.build_main_agent(apply_reset=False)` +
-          `CronMessageEvent`，build 后手动补发 `OnLLMRequestEvent` 再 await `reset_coro`。
-
-        返回 (response_text, cron_event, conversation)；失败或无文本时
-        conversation 为 None。
-        """
-        # v2.9.4 诊断指纹：确认运行进程加载的 pipeline 代码版本（排歧"旧进程跑旧码"）
-        logger.debug(
-            f"[Humanizer] pipeline start (api={_AGENT_PIPELINE_API or 'unknown'}) "
-            f"umo={umo[:40]}… prompt_len={len(prompt)}"
+        """通过 Agent Pipeline 生成主动回复（实现下沉 services.proactive_delivery）。"""
+        return await _proactive_delivery_svc.generate_proactive_reply(
+            self, umo, prompt, runtime=globals(), run_state=run_state
         )
-        session = MessageSession.from_str(umo)
-        resolved_self_id = self._resolve_platform_self_id(umo) or "astrbot"
-        # 主动场景禁用发消息工具：cron 平台元数据默认 support_proactive_message=True，
-        # 会让 build_main_agent 注入 SendMessageToUserTool。模型偶发调用它直发一条后，
-        # 插件还会用最终文本走 _send_via_stages 再发一次（框架去重仅在文本完全一致时
-        # 生效），导致同一轮消息偶现双发。主动消息由插件统一发送，agent 只需生成文本，
-        # 因此覆写为 False 移除该工具。发送阶段 _send_via_stages 会临时换回真实平台
-        # meta，不影响实际投递。
-        cron_meta = PlatformMetadata(
-            name="cron",
-            description="CronJob",
-            id=session.platform_id,
-            support_proactive_message=False,
-        )
-        if AgentWakeupEvent is not None:
-            cron_event = AgentWakeupEvent(
-                context=self.context,
-                session=session,
-                platform_meta=cron_meta,
-                prompt=prompt,
-                source="plugin",
-                source_id="humanizer_proactive",
-            )
-            try:
-                cron_event.message_obj.self_id = resolved_self_id
-            except Exception:  # noqa: BLE001
-                pass
-            cron_event.set_extra("humanizer_proactive", True)
-        else:
-            cron_event = CronMessageEvent(
-                context=self.context,
-                session=session,
-                message=prompt,
-                extras={"humanizer_proactive": True},
-                sender_id=resolved_self_id,
-            )
-            if HAS_AGENT_PIPELINE:
-                try:
-                    cron_event.platform_meta = cron_meta
-                except Exception as e:  # noqa: BLE001
-                    logger.debug(f"[Humanizer] 覆写主动事件平台元数据失败: {e}")
-
-        # v4.3.12：包装合成事件的 send，使管线发送在 aiocqhttp 平台上也能显式携带 self_id
-        # （置于 OnLLMRequestEvent 之前，确保 _send_via_stages 的包装层能正常看到
-        # _has_send_oper 确认信号）。
-        _base_event_send = cron_event.send
-
-        async def _proactive_event_send(message):
-            if message is None:
-                return
-            routed = await self._send_aiocqhttp_with_self_id(umo, message)
-            if routed is True:
-                if isinstance(cron_event, AstrMessageEvent):
-                    await AstrMessageEvent.send(cron_event, message)
-                else:
-                    setattr(cron_event, "_has_send_oper", True)
-                return
-            return await _base_event_send(message)
-
-        cron_event.send = _proactive_event_send
-
-        # 组装 MainAgentBuildConfig：
-        # - v4.30+ 优先走官方 `MainAgentBuildConfig.from_config(astr_conf)` 读取新版
-        #   `agent.config.*` 与 `provider_settings`，再覆写主动消息专用开关；
-        # - ≤4.29 按 `__dataclass_fields__` 过滤构造，保持向下兼容。
-        astr_conf = self.context.get_config(umo=umo)
-        config_fields = getattr(MainAgentBuildConfig, "__dataclass_fields__", {})
-        if callable(getattr(MainAgentBuildConfig, "from_config", None)):
-            config = MainAgentBuildConfig.from_config(astr_conf or {})
-            for _f, _v in (
-                ("streaming_response", False),
-                ("llm_safety_mode", False),
-                ("add_cron_tools", False),
-                ("enable_message_delivery", False),
-                ("call_request_hook", True),
-            ):
-                if hasattr(config, _f):
-                    setattr(config, _f, _v)
-        else:
-            provider_settings = (
-                astr_conf.get("provider_settings", {}) if astr_conf else {}
-            )
-            # 需要从会话配置读取的字段与默认值（其余字段交给框架默认）
-            _config_defaults: dict[str, object] = {
-                "tool_call_timeout": 120,
-                "tool_schema_mode": "full",
-                "sanitize_context_by_modalities": False,
-                "context_limit_reached_strategy": "truncate_by_turns",
-                "llm_compress_instruction": "",
-                "llm_compress_provider_id": "",
-                "max_context_length": -1,
-                "dequeue_context_length": 1,
-                "safety_mode_strategy": "system_prompt",
-                "computer_use_runtime": "local",
-                "max_quoted_fallback_images": 20,
-            }
-            config_kwargs = {
-                key: provider_settings.get(key, default)
-                for key, default in _config_defaults.items()
-                if key in config_fields
-            }
-            # 主动消息走流式=False + 关闭安全模式（与定时/主动场景一致，避免额外拦截）。
-            # v2.2.2：这三个字段也按 config_fields 过滤——部分框架版本
-            # MainAgentBuildConfig 缺这些字段时无条件传入会 TypeError，导致
-            # 主动消息静默降级轻量路径。
-            for _f, _v in (
-                ("streaming_response", False),
-                ("llm_safety_mode", False),
-                ("provider_settings", provider_settings),
-            ):
-                if _f in config_fields:
-                    config_kwargs[_f] = _v
-            # 主动问候不需要定时/定时器工具（避免 agent 反复调工具跑满步骤）
-            if "add_cron_tools" in config_fields:
-                config_kwargs["add_cron_tools"] = False
-            if "enable_message_delivery" in config_fields:
-                config_kwargs["enable_message_delivery"] = False
-            if "call_request_hook" in config_fields:
-                config_kwargs["call_request_hook"] = True
-            if "timezone" in config_fields:
-                config_kwargs["timezone"] = (
-                    astr_conf.get("timezone") if astr_conf else None
-                )
-            if "llm_compress_keep_recent_ratio" in config_fields:
-                config_kwargs["llm_compress_keep_recent_ratio"] = (
-                    provider_settings.get("llm_compress_keep_recent_ratio", 0.15)
-                )
-            elif "llm_compress_keep_recent" in config_fields:
-                config_kwargs["llm_compress_keep_recent"] = provider_settings.get(
-                    "llm_compress_keep_recent", 4
-                )
-
-            config = MainAgentBuildConfig(**config_kwargs)
-
-        try:
-            _build_params = inspect.signature(build_main_agent).parameters
-        except (TypeError, ValueError):
-            _build_params = {}
-        _supports_apply_reset = "apply_reset" in _build_params
-        build_kwargs: dict[str, object] = {
-            "event": cron_event,
-            "plugin_context": self.context,
-            "config": config,
-            "provider": None,
-            "req": None,
-        }
-        if _supports_apply_reset:
-            build_kwargs["apply_reset"] = False
-            # 旧版需要 build 后手动补发 OnLLMRequestEvent，避免重复派发
-            if hasattr(config, "call_request_hook"):
-                setattr(config, "call_request_hook", False)
-
-        result = await build_main_agent(**build_kwargs)
-        hook_already_called = (not _supports_apply_reset) and bool(
-            getattr(config, "call_request_hook", False)
-        )
-        if not result or not result.agent_runner:
-            if hook_already_called and getattr(
-                cron_event, "is_stopped", lambda: False
-            )():
-                logger.debug(f"[Humanizer] OnLLMRequestEvent 终止主动消息: {umo}")
-                setattr(cron_event, "_humanizer_terminated", True)
-                return None, cron_event, None
-            logger.warning(f"[Humanizer] build_main_agent 返回空结果: {umo}")
-            return None, cron_event, None
-
-        # 手动补发 OnLLMRequestEvent：仅在旧版 build_main_agent（未内置派发钩子）执行。
-        # v4.30+ 已在 build_main_agent 内通过 call_request_hook=True 于 runner.reset 之前
-        # 派发完毕，此处不得二次派发（否则触发重复计数/重复注入）。
-        reset_coro = getattr(result, "reset_coro", None)
-        reset_consumed = False
-
-        def _discard_reset() -> None:
-            """提前退出的分支里关闭未消费的重置协程，防 never-awaited 泄漏。"""
-            if reset_coro and not reset_consumed:
-                reset_coro.close()
-
-        if not hook_already_called:
-            try:
-                terminated = await call_event_hook(
-                    cron_event, EventType.OnLLMRequestEvent, result.provider_request
-                )
-            except Exception:
-                _discard_reset()
-                raise
-            if terminated:
-                _discard_reset()
-                logger.debug(f"[Humanizer] OnLLMRequestEvent 终止主动消息: {umo}")
-                # 打终止标记：调用方据此放弃本轮（被其他插件终止的主动请求不应
-                # 再走轻量路径重新生成——终止语义优先于回退）。
-                setattr(cron_event, "_humanizer_terminated", True)
-                return None, cron_event, None
-
-            if reset_coro:
-                # 主流程唯一消费点：执行会话重置钩子。
-                try:
-                    await reset_coro
-                except Exception as e:  # noqa: BLE001
-                    logger.warning(
-                        f"[Humanizer] 会话重置钩子执行失败（不影响本轮生成）: {e}"
-                    )
-                reset_consumed = True
-
-        runner = result.agent_runner
-        # v4.3.12：脱离 v4.30+ 原生 ConversationEventWriter，避免 runner.step() 在质检/
-        # 插话判定/确认发送之前就把原始主动提示词或被拦截草稿直接 flush 进会话数据库，
-        # 造成历史污染或与 `_save_proactive_history` 重复写入。
-        conv_writer = getattr(result, "conversation_events", None)
-        if conv_writer is not None:
-            try:
-                conv_writer.closed = True
-            except Exception:  # noqa: BLE001
-                pass
-        if getattr(runner, "_conversation_event_sink", None) is not None:
-            try:
-                runner._conversation_event_sink = None
-            except Exception:  # noqa: BLE001
-                pass
-        _ctx_cfg = getattr(runner, "request_context_manager_config", None)
-        if getattr(_ctx_cfg, "request_event_emitter", None) is not None:
-            try:
-                _ctx_cfg.request_event_emitter = None
-            except Exception:  # noqa: BLE001
-                pass
-
-        # 超时保护：模型挂起时 step_until_done 可能长时间阻塞；调度是单任务顺序执行，
-        # 一个会话卡住会阻塞所有会话的主动聊天，必须加超时。
-        if run_state is not None:
-            run_state["llm_invoked"] = True
-        try:
-            await asyncio.wait_for(
-                self._drain_runner(runner), timeout=_PROACTIVE_AGENT_TIMEOUT
-            )
-        except asyncio.TimeoutError:
-            logger.warning(f"[Humanizer] 主动消息 agent 生成超时({umo})")
-            _discard_reset()
-            # v3.9.5：超时属于「已实际调用模型但无结果」——标记失败，
-            # 使调用方护栏生效（此前超时被内部吞掉、不抛异常，护栏失效）。
-            if cron_event is not None:
-                setattr(cron_event, "_humanizer_pipeline_failed", True)
-            return None, cron_event, None
-
-        llm_resp = runner.get_final_llm_resp()
-        if not llm_resp or not llm_resp.completion_text:
-            logger.debug(f"[Humanizer] Agent 无文本响应: {umo}")
-            _discard_reset()
-            return None, cron_event, None
-
-        # v4.3.7（R7-P0）：优先读框架的结构化错误信号 role=="err"。
-        # 框架在模型全失败时把错误文案塞进 completion_text，role 标为 "err"
-        # （astrbot/core/agent/runners/tool_loop_agent_runner.py）。旧实现只靠
-        # 字符串黑名单，frameworks 换文案就漏网——实测
-        # `All available chat models are unavailable.`（42 字）既不在黑名单、
-        # 又因短于 80 字通过 is_plausible_greeting，会被当问候直接发给用户。
-        if str(getattr(llm_resp, "role", "") or "").strip().lower() == "err":
-            logger.warning(
-                f"[Humanizer] 主动消息模型返回错误响应(role=err)，已丢弃: "
-                f"{str(llm_resp.completion_text)[:120]!r} ({umo})"
-            )
-            self._bump_stats("proactive_model_error")
-            if cron_event is not None:
-                setattr(cron_event, "_humanizer_pipeline_failed", True)
-            _discard_reset()
-            return None, cron_event, None
-
-        response_text = llm_resp.completion_text.strip()
-        if not response_text:
-            _discard_reset()
-            return None, cron_event, None
-        # 附带会话对象，供发送成功后写回历史
-        conversation = getattr(result.provider_request, "conversation", None)
-        return response_text, cron_event, conversation
 
     async def _drain_runner(self, runner: object) -> None:
         """跑完 agent runner 的所有步骤（供 wait_for 超时包裹）。"""
@@ -3223,53 +3050,10 @@ class HumanizerPlugin(Star):
     async def _save_proactive_history(
         self, umo: str, response_text: str, conversation: object | None = None
     ) -> None:
-        """把主动消息写回会话历史（确认发送成功后调用，避免失败污染历史）。
-
-        写入"假用户消息（[主动消息] 前缀）+ 主动回复"消息对，让会话上下文连续：
-        - 下次 _get_last_messages 能提取到主动消息；
-        - 记忆类插件的记忆巩固能看到这次交互。
-        优先用新消息模型（UserMessageSegment/AssistantMessageSegment），
-        旧框架降级为 dict 格式。任何失败仅记 warning，不影响主流程。
-        """
-        try:
-            conv_mgr = self.context.conversation_manager
-            if conversation is None:
-                curr_cid = await conv_mgr.get_curr_conversation_id(umo)
-                if not curr_cid:
-                    logger.debug(f"[Humanizer] 会话为空，跳过主动消息历史写回: {umo}")
-                    return
-                conversation = await conv_mgr.get_conversation(umo, curr_cid)
-            if not conversation:
-                logger.debug(f"[Humanizer] 会话不存在，跳过历史写回: {umo}")
-                return
-            cid = getattr(conversation, "cid", None)
-            if not cid:
-                return
-
-            # 中性标记前缀：标注这是插件主动发起的内容（不引用任何具体插件）
-            user_prompt = "[主动消息] 请自然地延续对话。"
-            if HAS_NEW_MESSAGE_API:
-                try:
-                    user_msg = UserMessageSegment(content=[TextPart(text=user_prompt)])
-                    assistant_msg = AssistantMessageSegment(
-                        content=[TextPart(text=response_text)]
-                    )
-                    await conv_mgr.add_message_pair(
-                        cid=cid,
-                        user_message=user_msg,
-                        assistant_message=assistant_msg,
-                    )
-                    return
-                except Exception as e:  # noqa: BLE001
-                    logger.debug(f"[Humanizer] add_message_pair(新API) 失败，降级 dict: {e}")
-
-            await conv_mgr.add_message_pair(
-                cid=cid,
-                user_message={"role": "user", "content": user_prompt},
-                assistant_message={"role": "assistant", "content": response_text},
-            )
-        except Exception as e:  # noqa: BLE001
-            logger.warning(f"[Humanizer] 主动消息历史写回失败({umo}): {e}")
+        """把主动消息写回会话历史（实现下沉 services.proactive_delivery）。"""
+        await _proactive_delivery_svc.save_proactive_history(
+            self, umo, response_text, conversation, runtime=globals()
+        )
 
     def _remember_event_self_id(self, umo: str, event: object) -> None:
         """缓存入站真实消息携带的 self_id，供多连接场景下主动消息精确路由。"""
@@ -3289,109 +3073,20 @@ class HumanizerPlugin(Star):
             pass
 
     def _resolve_platform_self_id(self, umo: str) -> str:
-        """解析该会话应使用的 OneBot `self_id`（v4.3.12 增强）。
-
-        背景：aiocqhttp 的 `WebSocketReverseApi.call_action` 选路规则是
-        ①显式 `self_id` → ②事件上下文 `event_ws` → ③**仅当只有 1 个反向
-        WS 连接**时兜底。框架 `AiocqhttpAdapter.send_by_session` 传 `event=None`，
-        导致 `send_private_msg` / `send_group_msg` 从不带 `self_id`，多连接时必抛
-        `ApiNotAvailable`。
-
-        解析顺序：
-        1. 该 umo 历史上入站事件观测到的真实 `self_id`（在活跃连接表中时最权威）；
-        2. 同 platform_id 最近观测到的 `self_id`（在活跃连接表中）；
-        3. 该平台 `bot._wsr_api_clients` 仅有 1 个连接时取该唯一键；
-        4. `platform.meta().id` 恰好匹配连接键时采用；
-        5. 均无活跃连接但存在历史缓存时返回缓存值（便于 HTTP API 或诊断日志）。
-        """
-        try:
-            platform_id = str(umo).split(":", 1)[0]
-            platform = self.context.get_platform_inst(platform_id)
-            clients = (
-                getattr(getattr(platform, "bot", None), "_wsr_api_clients", None)
-                if platform is not None
-                else None
-            )
-            keys = [str(k) for k in clients if k] if isinstance(clients, dict) else []
-            umo_sid = getattr(self, "_umo_self_ids", {}).get(umo, "")
-            plat_sid = getattr(self, "_platform_self_ids", {}).get(platform_id, "")
-            if keys:
-                if umo_sid and umo_sid in keys:
-                    return umo_sid
-                if plat_sid and plat_sid in keys:
-                    return plat_sid
-                if len(keys) == 1:
-                    return keys[0]
-                if platform is not None:
-                    meta = platform.meta()
-                    mid = str(getattr(meta, "id", "") or "")
-                    if mid in keys:
-                        return mid
-                return ""
-            return umo_sid or plat_sid or ""
-        except Exception:  # noqa: BLE001
-            return ""
+        """解析该会话应使用的 OneBot self_id（实现下沉 services.proactive_delivery）。"""
+        return _proactive_delivery_svc.resolve_platform_self_id(self, umo)
 
     def _aiocqhttp_diag_suffix(self, umo: str, exc: BaseException) -> str:
-        """ApiNotAvailable 报错时附带连接数与 self_id 诊断，区分「WS 断连」与「多连接缺路由」。"""
-        if type(exc).__name__ != "ApiNotAvailable":
-            return ""
-        try:
-            platform_id = str(umo).split(":", 1)[0]
-            platform = self.context.get_platform_inst(platform_id)
-            bot = getattr(platform, "bot", None) if platform is not None else None
-            clients = getattr(bot, "_wsr_api_clients", None)
-            client_count = len(clients) if isinstance(clients, dict) else -1
-            sid = self._resolve_platform_self_id(umo) or "-"
-            return f" [aiocqhttp diag: self_id={sid}, wsr_clients={client_count}]"
-        except Exception:  # noqa: BLE001
-            return ""
+        """ApiNotAvailable 报错时附带连接数与 self_id 诊断。"""
+        return _proactive_delivery_svc.aiocqhttp_diag_suffix(self, umo, exc)
 
     async def _send_aiocqhttp_with_self_id(
         self, umo: str, chain: MessageChain
     ) -> bool | None:
-        """在 aiocqhttp 平台上显式携带 self_id 发送消息，绕过 send_by_session(event=None)。
-
-        返回 True 表示已通过 aiocqhttp 通道完成发送；返回 None 表示当前会话不适用
-        （非 aiocqhttp 平台、缺少有效数字 session_id 或无可用 self_id），交由调用方
-        走标准 `context.send_message`。传输异常（如 WS 断连抛 ApiNotAvailable）原样上抛。
-        """
-        parts = str(umo).split(":", 2)
-        if len(parts) != 3:
-            return None
-        platform_id, msg_type, raw_session_id = parts
-        platform = self.context.get_platform_inst(platform_id)
-        if platform is None:
-            return None
-        bot = getattr(platform, "bot", None)
-        if bot is None or not hasattr(bot, "send_private_msg"):
-            return None
-        if not isinstance(getattr(bot, "_wsr_api_clients", None), dict):
-            return None
-        is_group = msg_type == "GroupMessage"
-        session_id = raw_session_id.split("_")[-1] if is_group else raw_session_id
-        if not session_id or not session_id.isdigit():
-            return None
-        self_id = self._resolve_platform_self_id(umo)
-        if not self_id:
-            return None
-        try:
-            from aiocqhttp import Event as OneBotEvent
-            from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_message_event import (
-                AiocqhttpMessageEvent,
-            )
-        except ImportError:
-            return None
-        self_id_val: int | str = int(self_id) if self_id.isdigit() else self_id
-        synthetic_event = OneBotEvent({"self_id": self_id_val})
-        await AiocqhttpMessageEvent.send_message(
-            bot=bot,
-            message_chain=chain,
-            event=synthetic_event,
-            is_group=is_group,
-            session_id=session_id,
+        """在 aiocqhttp 平台上显式携带 self_id 发送消息。"""
+        return await _proactive_delivery_svc.send_aiocqhttp_with_self_id(
+            self, umo, chain
         )
-        return True
 
     async def _send_proactive_chain(self, umo: str, chain: MessageChain) -> bool:
         """主动消息统一通道发送：aiocqhttp 优先显式带 self_id，其余走 context.send_message。"""
@@ -3401,142 +3096,18 @@ class HumanizerPlugin(Star):
         return bool(await self.context.send_message(umo, chain))
 
     async def _send_via_stages(self, event: object, text: str) -> bool:
-        """通过完整装饰/响应阶段发送主动消息（ResultDecorateStage + RespondStage）。
-
-        主动消息作为 LLM 结果走标准装饰链（分段、TTS、引用处理等），
-        并让 RespondStage 分发 after_message_sent 事件——记忆类插件的
-        记忆巩固钩子因此被触发。框架未提供 plugin_manager 时降级为直接发送。
-        """
-        try:
-            result = event.plain_result(text)
-            result.set_result_content_type(ResultContentType.LLM_RESULT)
-            event.set_result(result)
-            setattr(event, "__is_llm_reply", True)
-
-            plugin_manager = getattr(self.context, "_star_manager", None)
-            if not plugin_manager:
-                # 降级：直接发送
-                result = event.get_result()
-                if result and result.chain:
-                    await event.send(result)
-                    event.clear_result()
-                    return True
-                event.clear_result()
-                return False
-
-            pipe_ctx = PipelineContext(
-                self.context.get_config(umo=event.unified_msg_origin),
-                plugin_manager,
-                event.get_platform_id(),
-            )
-
-            old_platform_meta = event.platform_meta
-            platform = self.context.get_platform_inst(event.get_platform_id())
-            if platform:
-                event.platform_meta = platform.meta()
-
-            send_count = 0
-            send_confirmed = False
-            original_send = event.send
-
-            async def tracked_send(*args, **kwargs):
-                nonlocal send_count, send_confirmed
-                r = await original_send(*args, **kwargs)
-                send_count += 1
-                # v4.3.9（R8-B P1-2）：CronMessageEvent.send 在「平台未找到」时
-                # 静默 return（框架 cron/events.py:56-61），既不抛异常也不返回
-                # False——旧实现无条件 +1，把「平台未找到」误判成发送成功，
-                # 进而误加未回复计数、误写历史、误记 proactive_sent。
-                # 只有真正走完 super().send() 才会置 _has_send_oper
-                # （astr_message_event.py），用它做二次确认。
-                if r is not False and getattr(event, "_has_send_oper", False):
-                    send_confirmed = True
-                return r
-
-            event.send = tracked_send
-            try:
-                for stage_cls in (ResultDecorateStage, RespondStage):
-                    stage = stage_cls()
-                    await stage.initialize(pipe_ctx)
-                    processed = stage.process(event)
-                    if hasattr(processed, "__aiter__"):
-                        async for _ in processed:
-                            pass
-                    else:
-                        await processed
-                    if event.is_stopped():
-                        break
-                return send_confirmed
-            finally:
-                event.send = original_send
-                event.platform_meta = old_platform_meta
-        except Exception as e:  # noqa: BLE001
-            logger.warning(
-                f"[Humanizer] 主动消息发送阶段失败({getattr(event, 'unified_msg_origin', '?')}): {e}"
-            )
-            return False
+        """通过完整装饰/响应阶段发送主动消息（实现下沉 services.proactive_delivery）。"""
+        return await _proactive_delivery_svc.send_via_stages(
+            self, event, text, runtime=globals()
+        )
 
     async def _get_last_messages(self, umo: str) -> tuple[str, str]:
-        """从会话历史取最近一条用户消息与 AI 消息（用于上下文拼接）。
-
-        会话历史存于 Conversation.history（JSON 字符串，消息为 {role, content}
-        dict 列表），解析方式与 AstrBot 主 agent 一致（json.loads(history)）。
-        具体解析逻辑见 proactive.extract_last_messages（纯函数，可离线测试）。
-        """
-        last_user, last_ai = "", ""
-        try:
-            conv_mgr = self.context.conversation_manager
-            cid = await conv_mgr.get_curr_conversation_id(umo)
-            if not cid:
-                return last_user, last_ai
-            conv = await conv_mgr.get_conversation(umo, cid)
-            if not conv or not conv.history:
-                return last_user, last_ai
-            last_user, last_ai = extract_last_messages(conv.history)
-        except Exception as e:  # noqa: BLE001
-            logger.warning(f"[Humanizer] 读取会话历史失败({umo}): {e}")
-        return last_user, last_ai
+        """从会话历史取最近一条用户消息与 AI 消息。"""
+        return await _proactive_delivery_svc.get_last_messages(self, umo)
 
     async def _get_curr_persona_prompt(self, umo: str) -> str:
-        """获取当前会话生效的人设提示词（用户在 AstrBot 配置的人格 prompt）。
-
-        解析链路与主 agent 一致：
-        conversation.persona_id → persona_manager.resolve_selected_persona → persona["prompt"]。
-        读取失败或无人设时返回空串，由调用方使用兜底句。
-        """
-        try:
-            conv_mgr = self.context.conversation_manager
-            cid = await conv_mgr.get_curr_conversation_id(umo)
-            if not cid:
-                return ""
-            conv = await conv_mgr.get_conversation(umo, cid)
-            conv_persona_id = getattr(conv, "persona_id", None) if conv else None
-            # 从 umo 解析平台名（如 "aiocqhttp:GroupMessage:123" → "aiocqhttp"）
-            platform_name = umo.split(":")[0] if ":" in umo else "webchat"
-            # v4.3.8：宿主 4.30 起 resolve_selected_persona 签名收敛为
-            # (umo, platform_name) 且返回三元组；旧宿主（≤4.29）还接受
-            # conversation_persona_id / provider_settings 并返回四元组。
-            # 旧写法在新宿主上抛 TypeError → 主动消息静默退化为兜底人设
-            # （实测 2026-12-10 14:43 日志「读取会话人设失败」即此因）。
-            # 这里「新签名优先、旧签名兜底」，两种宿主都能取到人设。
-            persona_manager = self.context.persona_manager
-            try:
-                resolved = await persona_manager.resolve_selected_persona(
-                    umo=umo, platform_name=platform_name
-                )
-                persona = resolved[1] if len(resolved) > 1 else None
-            except TypeError:
-                _, persona, _, _ = await persona_manager.resolve_selected_persona(
-                    umo=umo,
-                    conversation_persona_id=conv_persona_id,
-                    platform_name=platform_name,
-                    provider_settings={},
-                )
-            if persona and isinstance(persona, dict):
-                return str(persona.get("prompt") or "").strip()
-        except Exception as e:  # noqa: BLE001
-            logger.warning(f"[Humanizer] 读取会话人设失败({umo}): {e}")
-        return ""
+        """获取当前会话生效的人设提示词（兼容 AstrBot ≤4.29 与 4.30+）。"""
+        return await _proactive_delivery_svc.get_curr_persona_prompt(self, umo)
 
     # ------------------------------------------------------------------
     # v4.1.0：应声虫复读——搞怪消息触发时原样学舌
@@ -3812,11 +3383,20 @@ class HumanizerPlugin(Star):
     # ---- 打字延迟辅助 ----
 
     def _t(self, key: str, default=None):
-        """读取"拟人打字"分组的配置值（v3.4）。"""
+        """读取"拟人打字"分组的配置值（v3.4；v4.3.14 支持 typing_preset 覆盖）。"""
+        override = self._typing_preset_override(key)
+        if override is not None:
+            return override
         return self._group("typing", key, default)
 
     def _t_num(self, key: str, default, cast=float):
-        """读取打字组数值配置；非法值回落默认。"""
+        """读取打字组数值配置；非法值回落默认（v4.3.14 支持 typing_preset 覆盖）。"""
+        override = self._typing_preset_override(key)
+        if override is not None:
+            try:
+                return cast(override)
+            except (TypeError, ValueError):
+                pass
         return self._group_num("typing", key, default, cast)
 
     def _is_llm_reply(self, event: AstrMessageEvent) -> bool:
@@ -4089,158 +3669,20 @@ class HumanizerPlugin(Star):
         return False
 
     def _resolve_allowed_corpus_path(self, body: str) -> str:
-        """把用户给的语料路径解析为插件数据目录内的绝对路径；越界或不存在返回空串。
-
-        v2.2.2 / v4.3.13（B-5）安全：/style_import、/style_refine 与 colleague 导入
-        只允许读取插件数据目录（plugin_data/astrbot_plugin_wanna_be_human[/astrbot_plugin_human_style]）
-        内的文件——支持位于允许目录内的绝对路径以及相对允许目录（如 ``files/a.txt``）
-        或进程 CWD 的相对路径；通过 realpath + normcase + commonpath 拦截 ``..``
-        穿越、软链逃逸与 Windows 盘符大小写差异。
-        """
-        raw = (body or "").strip()
-        if not raw:
-            return ""
-        allow_dirs = list(getattr(self, "_style_upload_dirs", None) or [])
-        if not allow_dirs:
-            # 命令路径下 _style_upload_dirs 尚未初始化：解析插件数据目录
-            allow_dirs = []
-            try:
-                from astrbot.core.utils.astrbot_path import get_astrbot_plugin_data_path
-
-                pd = get_astrbot_plugin_data_path()
-                allow_dirs = [
-                    os.path.join(pd, "astrbot_plugin_wanna_be_human"),
-                    os.path.join(pd, "astrbot_plugin_human_style"),
-                ]
-            except Exception:  # noqa: BLE001
-                allow_dirs = [os.path.dirname(self._user_corpus_path)]
-
-        expanded = os.path.expanduser(raw)
-        candidates: list[str] = []
-        if os.path.isabs(expanded):
-            candidates.append(expanded)
-        else:
-            # 优先按各允许目录解析相对路径（如 files/xxx.txt），再兼容相对 CWD 写法
-            for d in allow_dirs:
-                candidates.append(os.path.join(d, expanded))
-            candidates.append(expanded)
-
-        existing_outside = False
-        for cand in candidates:
-            if not os.path.isfile(cand):
-                continue
-            real_candidate = os.path.realpath(cand)
-            for d in allow_dirs:
-                if self._is_within_dir(real_candidate, d):
-                    return real_candidate
-            existing_outside = True
-
-        if existing_outside:
-            logger.warning(f"[HumanStyle] 拒绝越界语料路径: {body!r}")
-        return ""
+        """把用户给的语料路径解析为插件数据目录内的绝对路径（下沉 services.style_commands）。"""
+        return _style_commands_svc.resolve_allowed_corpus_path(self, body)
 
     async def _load_custom_corpus_files(self) -> list[str]:
-        """读取配置里用户上传的自定义语料文件，导入用户语料池（与 base 结合）。
-
-        file 类型配置存相对路径（files/...，位于 data/plugin_data/<本插件名>/ 下）；
-        幂等：追加去重，重复加载不会产生重复数据。
-        返回本次实际成功新导入的文件相对路径列表（供 auto_extract_on_upload 判断）。
-        """
-        newly_imported: list[str] = []
-        try:
-            files = self._cfg("custom_corpus_files") or []
-            if not isinstance(files, list) or not files:
-                return newly_imported
-            # 插件数据目录（file 上传落地处；兼容原 human_style 插件的上传目录）
-            base_dir = None
-            try:
-                from astrbot.core.utils.astrbot_path import get_astrbot_plugin_data_path
-
-                pd = get_astrbot_plugin_data_path()
-                mine = os.path.join(pd, "astrbot_plugin_wanna_be_human")
-                legacy = os.path.join(pd, "astrbot_plugin_human_style")
-                base_dir = mine
-                self._style_upload_dirs = [mine, legacy]
-            except Exception:  # noqa: BLE001
-                base_dir = None
-                self._style_upload_dirs = []
-            imported = 0
-            for rel in files:
-                if not isinstance(rel, str) or rel in self._imported_files:
-                    continue
-                # v2.2.2 安全：拒绝绝对路径与 `..` 穿越——file 配置只应引用
-                # 插件数据目录下的上传文件，防止任意文件读取。
-                if os.path.isabs(rel) or ".." in rel.split(os.sep) or ".." in rel.split("/"):
-                    logger.warning(f"[HumanStyle] 拒绝越界语料路径: {rel!r}")
-                    continue
-                abs_path = ""
-                for d in getattr(self, "_style_upload_dirs", [base_dir] if base_dir else []):
-                    if not d:
-                        continue
-                    cand = os.path.join(d, rel)
-                    try:
-                        # realpath + normcase + commonpath 校验（防软链/前缀穿越/大小写差异）
-                        if os.path.isfile(cand) and self._is_within_dir(cand, d):
-                            abs_path = os.path.realpath(cand)
-                            break
-                    except OSError:
-                        continue
-                if not abs_path or not os.path.isfile(abs_path):
-                    continue
-                try:
-                    with open(abs_path, "r", encoding="utf-8", errors="replace") as f:
-                        text = f.read()
-                    pairs = parse_corpus_text(text, os.path.basename(abs_path))
-                    added = append_pairs_to_pool(self._user_corpus_path, pairs)
-                    self._imported_files.add(rel)
-                    self._save_style_state()
-                    newly_imported.append(rel)
-                    imported += added
-                except Exception as e:  # noqa: BLE001
-                    logger.warning(f"[HumanStyle] 自定义语料 {rel} 导入失败: {e}")
-            if imported:
-                logger.info(f"[HumanStyle] 自定义语料已导入 {imported} 对到用户语料池（与内置语料结合）")
-        except Exception as e:  # noqa: BLE001
-            logger.warning(f"[HumanStyle] 自定义语料加载失败: {e}")
-        return newly_imported
+        """读取配置里用户上传的自定义语料文件，导入用户语料池（下沉 services.style_commands）。"""
+        return await _style_commands_svc.load_custom_corpus_files(self)
 
     async def _maybe_extract_from_config(
         self, newly_imported: list[str] | None = None
     ) -> None:
-        """配置界面驱动的提炼动作（不阻塞启动，失败静默）。
-
-        1. 上传新语料 + auto_extract_on_upload → 自动提炼「我的风格」并启用
-        2. rebuild_style 勾选 → 用有效语料重新提炼当前启用风格并自动复位开关
-
-        v4.3.13（B-1）：接收 ``_startup_tasks`` 传入的实际新导入清单 ``newly_imported``，
-        消除「先导入再查 new_files 恒为空」导致的死代码，且缺失/不可读文件不再每次启动反复提炼。
-        """
-        try:
-            # 场景 2：rebuild_style 触发器优先（用户显式勾选）
-            if self._cfg("rebuild_style", False):
-                target = str(self._cfg("active_style") or "").strip() or "我的风格"
-                logger.info(f"[HumanStyle] 配置触发：重新提炼风格「{target}」…")
-                await self._build_profile(target, n=50, reply_to=None)
-                self._set_cfg("rebuild_style", False)
-                await self.config.save_config_async()
-                logger.info(f"[HumanStyle] 风格「{target}」已重新提炼")
-                return
-            # 场景 1：检测新增上传的语料文件（仅对实际成功导入的文件触发提炼）
-            if newly_imported is None:
-                files = self._cfg("custom_corpus_files") or []
-                if not new_files(files, sorted(self._imported_files)):
-                    return
-                newly_imported = await self._load_custom_corpus_files()
-            if not newly_imported:
-                return
-            if not self._cfg("auto_extract_on_upload", True):
-                return
-            logger.info(
-                f"[HumanStyle] 检测到 {len(newly_imported)} 个新上传语料文件，自动提炼「我的风格」…"
-            )
-            await self._build_profile("我的风格", n=50, reply_to=None)
-        except Exception as e:  # noqa: BLE001
-            logger.warning(f"[HumanStyle] 配置驱动提炼失败（已跳过）: {e}")
+        """配置界面驱动的提炼动作（下沉 services.style_commands）。"""
+        await _style_commands_svc.maybe_extract_from_config(
+            self, newly_imported=newly_imported
+        )
 
     async def _startup_tasks(self) -> None:
         """风格启动初始化任务（串行执行，避免并发提炼冲突）。
@@ -4420,6 +3862,37 @@ class HumanizerPlugin(Star):
             cleanup = list(self._cleanup_ring)[-10:][::-1]
         except Exception:  # noqa: BLE001
             cleanup = []
+        metrics = getattr(self, "_metrics", None)
+        try:
+            preview_raw = list(getattr(metrics, "inject_last_preview", []) or [])
+            preview = [dict(p) for p in preview_raw if isinstance(p, dict)]
+            preview_by_name = {str(p.get("name") or ""): p for p in preview}
+            inject_last_ts = float(getattr(metrics, "inject_last_ts", 0.0) or 0.0)
+            trimmed_turns = int(getattr(metrics, "inject_trimmed_turns", 0) or 0)
+        except Exception:  # noqa: BLE001
+            preview, preview_by_name, inject_last_ts, trimmed_turns = [], {}, 0.0, 0
+        last_map = getattr(self, "_inject_last", {}) or {}
+        last_system_chars = sum(
+            int(last_map.get(spec.name, 0) or 0)
+            for spec in INJECTORS
+            if spec.placement == "system"
+        )
+        last_tail_chars = sum(
+            int(last_map.get(spec.name, 0) or 0)
+            for spec in INJECTORS
+            if spec.placement != "system"
+        )
+        last_total_chars = last_system_chars + last_tail_chars
+        qc_fn = getattr(self, "web_qc_summary", None)
+        if callable(qc_fn):
+            qc_summary = qc_fn()
+        elif metrics is not None and hasattr(metrics, "qc_summary"):
+            try:
+                qc_summary = metrics.qc_summary()
+            except Exception:  # noqa: BLE001
+                qc_summary = {"by_rule": [], "recent": []}
+        else:
+            qc_summary = {"by_rule": [], "recent": []}
 
         return {
             "rhythm": rhythm,
@@ -4443,19 +3916,47 @@ class HumanizerPlugin(Star):
                 else 0.0,
                 "breakdown": inject_breakdown,
                 "recent": list(getattr(self, "_inject_recent", [])),
-                # v4.8.0：声明式注入管线 + 最近一轮各注入器字符数
+                # v4.8.0 / v4.3.14：声明式注入管线 + 单轮预算/预览快照
                 "pipeline": [
                     {
                         **spec.as_dict(),
                         "last_chars": int(
-                            getattr(self, "_inject_last", {}).get(spec.name, 0)
+                            last_map.get(spec.name, 0) or 0
+                        ),
+                        "raw_chars": int(
+                            (preview_by_name.get(spec.name) or {}).get(
+                                "raw_chars", last_map.get(spec.name, 0) or 0
+                            )
+                            or 0
+                        ),
+                        "budget": int(MAX_CHARS_BY_NAME.get(spec.name, 0) or 0),
+                        "truncated": bool(
+                            (preview_by_name.get(spec.name) or {}).get(
+                                "truncated", False
+                            )
+                        ),
+                        "dropped": bool(
+                            (preview_by_name.get(spec.name) or {}).get(
+                                "dropped", False
+                            )
                         ),
                     }
                     for spec in INJECTORS
                 ],
+                "budget": {
+                    "total_budget": TOTAL_INJECT_BUDGET,
+                    "last_total_chars": last_total_chars,
+                    "last_system_chars": last_system_chars,
+                    "last_tail_chars": last_tail_chars,
+                    "trimmed_turns": trimmed_turns,
+                    "last_ts": inject_last_ts,
+                },
+                "preview": preview,
             },
             # v4.4.0：debug 开启时最近 10 次规则清理明细（内存态）
             "cleanup": cleanup,
+            # v4.3.14：QC 规则级命中聚合（内存态，供控制台反推调优）
+            "qc": qc_summary,
         }
 
     def web_stats(self) -> dict:
@@ -4496,7 +3997,11 @@ class HumanizerPlugin(Star):
                 "active_style_invalid": bool(
                     configured_style and configured_style != effective_style
                 ),
-                "life_enabled": bool(self._life("enable_life", True)),
+                "life_enabled": bool(
+                    self._time_flag("enable_life", True)
+                    if callable(getattr(self, "_time_flag", None))
+                    else getattr(self, "_life")("enable_life", True)
+                ),
                 "tracked_sessions": len(self._next_trigger_ts),
                 # v4.2.0：运行版本/启动时间（只读）——重载后此处变为新版本
                 "version": str(getattr(self, "_plugin_version", "") or ""),
@@ -4598,6 +4103,16 @@ class HumanizerPlugin(Star):
         """真人感规则列表（只读出口）。"""
         return self._rules_list()
 
+    def web_qc_summary(self) -> dict:
+        """QC 规则级命中聚合只读出口（内存态，半初始化桩安全兜底）。"""
+        metrics = getattr(self, "_metrics", None)
+        if metrics is not None and hasattr(metrics, "qc_summary"):
+            try:
+                return metrics.qc_summary()
+            except Exception:  # noqa: BLE001
+                pass
+        return {"by_rule": [], "recent": []}
+
     def web_rules_apply(self, action: str, payload: dict) -> tuple[bool, str]:
         """规则增删改（控制台出口，薄封装 _rules_apply）。"""
         return self._rules_apply(action, payload)
@@ -4612,6 +4127,30 @@ class HumanizerPlugin(Star):
         收敛此前 web_api 直接读取的 _next_trigger_ts/_proactive_unanswered/
         _last_user_ts 与 _p/_p_int 配置读取；仅取值，不产生副作用。
         """
+        recent_sent_map: dict[str, list[dict]] = {}
+        try:
+            from humanizer_core.privacy import mask_pii
+
+            state = getattr(self, "_proactive_state", None)
+            raw_recent = getattr(state, "recent_sent", None) or {}
+            if isinstance(raw_recent, dict):
+                for umo, items in list(raw_recent.items()):
+                    if not isinstance(items, list):
+                        continue
+                    safe_items = []
+                    for it in items[-3:]:
+                        if not isinstance(it, dict):
+                            continue
+                        txt = mask_pii(str(it.get("text") or ""))[:80]
+                        if txt:
+                            safe_items.append(
+                                {"ts": float(it.get("ts") or 0.0), "text": txt}
+                            )
+                    if safe_items:
+                        recent_sent_map[str(umo)] = safe_items
+        except Exception:  # noqa: BLE001
+            recent_sent_map = {}
+
         return {
             "enabled": bool(self._p("enable_proactive", False)),
             "quiet_hours": str(self._p("proactive_quiet_hours") or ""),
@@ -4635,6 +4174,7 @@ class HumanizerPlugin(Star):
             "triggers": dict(self._next_trigger_ts or {}),
             "unanswered": dict(self._proactive_unanswered or {}),
             "last_user_ts": dict(self._last_user_ts or {}),
+            "recent_sent": recent_sent_map,
         }
 
     def _effective_active_style(self) -> str:
@@ -4692,10 +4232,10 @@ class HumanizerPlugin(Star):
                 )
             except Exception as e:  # noqa: BLE001
                 logger.debug(f"[TypingPresence] 启动异常(忽略): {e}")
-        injected: dict[str, int] = {}
+        produced: dict[str, str] = {}
         for spec in INJECTORS:
             # 依赖项本轮没有产出（例如风格未启用）时，后续注入器一并跳过
-            if any(dep not in injected for dep in spec.depends_on):
+            if any(dep not in produced for dep in spec.depends_on):
                 continue
             try:
                 text = await getattr(self, spec.handler)(event, req)
@@ -4705,11 +4245,27 @@ class HumanizerPlugin(Star):
                 continue
             if not text:
                 continue
-            # v4.3.9（R8-A P1-1/P1-3）：记录与落位此前在 try 之外，且
-            # `_apply_injection` 的 system 分支内部无 try（只靠外层 finally-less
-            # 结构），实测可抛异常逃出整个 on_llm_request 钩子——违反「单项异常
-            # 只跳过该项、绝不影响回复」的设计承诺。现在把这两步一并纳入兜底：
-            # 记录失败只丢统计，落位失败只丢这一段注入，都不影响整轮请求。
+            produced[spec.name] = str(text)
+
+        # 单项预算 + 跨项总预算（优先级裁剪），避免大档案/多规则叠加撑爆上下文；
+        # 正常轮均在预算内零改动透传。
+        budgeted = apply_turn_budget(produced)
+        budgeted_by_name = {entry["name"]: entry for entry in budgeted}
+        injected: dict[str, int] = {}
+        for spec in INJECTORS:
+            entry = budgeted_by_name.get(spec.name)
+            if not entry:
+                continue
+            text = entry["text"]
+            if not text:
+                if entry.get("dropped") and self._inject_debug():
+                    logger.debug(
+                        f"[Humanizer] 注入 {spec.name} 超出总预算已裁剪跳过"
+                        f"（原 {entry['raw_chars']} 字）"
+                    )
+                continue
+            # v4.3.9（R8-A P1-1/P1-3）：记录与落位纳入各自 try，单项异常只跳过
+            # 该项、绝不影响整轮请求。
             try:
                 self._record_inject(spec.record_key, text)
             except Exception as e:  # noqa: BLE001
@@ -4722,9 +4278,15 @@ class HumanizerPlugin(Star):
                     logger.warning(
                         f"[Humanizer] 注入 {spec.name} 落位失败（已跳过）: {e}"
                     )
+                entry["text"] = ""
+                entry["chars"] = 0
+                entry["dropped"] = True
                 continue
             injected[spec.name] = len(text)
         self._inject_last = injected
+        metrics = getattr(self, "_metrics", None)
+        if metrics is not None and hasattr(metrics, "record_inject_preview"):
+            metrics.record_inject_preview(budgeted)
 
     async def _produce_time_text(self, event: AstrMessageEvent, req) -> str:
         """时间上下文（v3.0 合并注入；独立于风格开关）。"""
@@ -4909,7 +4471,7 @@ class HumanizerPlugin(Star):
         try:
             gates = resolve_context_gates(
                 enable_gap=bool(self._time("enable_gap", True)),
-                enable_life=bool(self._life("enable_life", True)),
+                enable_life=bool(self._time_flag("enable_life", True)),
                 rhythm_enable=self._time_flag("rhythm_enable", True),
                 continuity_inject=self._time_flag("continuity_inject", True),
                 include_calendar=self._time_flag("include_calendar", True),
@@ -5072,343 +4634,66 @@ class HumanizerPlugin(Star):
         return gap_fn(self._prev_seen.get(umo), now_cn().timestamp(), gap_threshold)
 
     def _life_state_text(self) -> tuple[str, str]:
-        """生活状态文本 + 行标签（v4.3.11 起都用“你自己”明确主语）。
-
-        LLM 时间线模式（你自己当前时段）与基础模板（你自己当前状态）的
-        标签都限定为 bot 自己：旧的「当前时段」没有主语，模型容易把注入的
-        bot 日程误读成用户的位置/行程。
-        """
-        if not self._life("enable_life", True):
-            return "", "你自己当前状态"
-        if bool(self._life("enable_llm_timeline", False)):
-            text = self._llm_timeline_text()
-            if text:
-                return text, "你自己当前时段"
-            # LLM 时间线不可用（生成中/失败）：回退基础模板，避免注入空行
-        return self._life_block(compact=True), "你自己当前状态"
+        """生活状态文本 + 行标签（实现下沉 services.life_timeline）。"""
+        return _life_timeline_svc.life_state_text(self)
 
     def _life_block(self, compact: bool | None = None) -> str:
-        """构建基础生活状态文本（v2.5 日程模板）。
-
-        v4.3.13（A-3/A-4）：统一采用 ``now_cn()``（东八区），消除 UTC 容器/VPS 下
-        与 `<time_context>` 墙钟的时区错位；``compact=True`` 时始终输出无标题的
-        「正在做什么 + 心情」两行，避免拼出双标题。
-        """
-        try:
-            schedule = str(self._life("schedule") or "").strip() or None
-            fallback = str(self._life("fallback_doing") or "").strip()
-            pool = self._life("mood_pool")
-            if isinstance(pool, str) and pool.strip():
-                mood_pool = tuple(
-                    p.strip() for p in pool.replace("，", ",").split(",") if p.strip()
-                )
-            else:
-                mood_pool = ()
-            use_compact = bool(self._time("enable_gap", True)) if compact is None else bool(compact)
-            if use_compact:
-                return self._life_activity_text(
-                    schedule or "", fallback, mood_pool,
-                    bool(self._life("mood_enabled", True)),
-                )
-            return build_life_context(
-                now_cn(),
-                schedule=schedule or "",
-                fallback_doing=fallback,
-                mood_pool=mood_pool,
-                enable_mood=bool(self._life("mood_enabled", True)),
-            )
-        except Exception as e:  # noqa: BLE001
-            if self._life("debug", False):
-                logger.warning(f"[Humanizer] 生活状态构建失败（已跳过）: {e}")
-            return ""
+        """构建基础生活状态文本（实现下沉 services.life_timeline）。"""
+        return _life_timeline_svc.life_block(self, compact=compact, now_fn=now_cn)
 
     def _life_activity_text(
         self, schedule: str, fallback: str, mood_pool: tuple[str, ...], enable_mood: bool
     ) -> str:
-        """只渲染「正在做什么 + 心情」两行（时间行由墙钟统一提供，不重复）。"""
-        from humanizer_core.life import (
-            parse_schedule,
-            resolve_doing,
-            mood_for_day,
+        """只渲染「正在做什么 + 心情」两行。"""
+        return _life_timeline_svc.life_activity_text(
+            schedule, fallback, mood_pool, enable_mood, now_fn=now_cn
         )
-
-        now = now_cn()
-        doing = resolve_doing(parse_schedule(schedule), now)
-        if not doing:
-            doing = fallback
-        mood = mood_for_day(now, mood_pool) if enable_mood else ""
-        lines = []
-        if doing:
-            lines.append(f"你正在：{doing}")
-        if mood:
-            lines.append(f"心情：{mood}")
-        return "\n".join(lines)
 
     def _llm_timeline_text(self) -> str:
-        """LLM 生活时间线时段文案（无当日时间线/生成中时返回空串）。
-
-        无时间线时不触发后台生成——生成由日更循环与 _ensure_life_state 负责；
-        这里只做读取与渲染，绝不阻塞回复。
-        """
-        try:
-            now = now_cn()
-            state = self._ensure_life_state(now)
-            if state is None:
-                return ""
-            match = select_current_slot(state.timeline, minute_of_day(now))
-            if match is None:
-                return ""
-            return build_life_slot_text(
-                state,
-                match,
-                mood_enabled=bool(self._life("mood_enabled", True)),
-                mood_pool=str(self._life("mood_pool") or "").strip(),
-            )
-        except Exception as e:  # noqa: BLE001
-            if self._life("debug", False):
-                logger.warning(f"[Humanizer] LLM 时间线渲染失败（已跳过）: {e}")
-            return ""
+        """LLM 生活时间线时段文案。"""
+        return _life_timeline_svc.llm_timeline_text(self, now_fn=now_cn)
 
     def _ensure_life_state(self, now) -> LifeState | None:
-        """取当日生活线；没有则触发后台生成（不阻塞本次回复），失败超限回退模板。
-
-        与并入前独立插件的行为一致：生成中本条消息只跳过时段行，
-        时间/间隙照常注入。
-        """
-        date = now.date().isoformat()
-        cur = self._life_state_cache.get(date)
-        if cur is None and self._life_store is not None:
-            cur = self._life_store.current_for_date(date)
-        if cur is not None:
-            return cur
-        if self._life_store is not None:
-            self._life_store.archive_before_generation(date)
-        if self._life_failures.get(date, 0) >= _LIFE_MAX_AUTO_FAILURES:
-            return self._fallback_life_state(date)
-        existing = self._life_gen_tasks.get(date)
-        if existing is not None and not existing.done():
-            return None  # 该日期已有生成任务在跑（v3.9.5 按日期单飞）
-        if not self._life_generating:
-            try:
-                # v3.9.5：创建前置位标志，消除"检查与置位之间"的并发窗口
-                self._life_generating = True
-                task = asyncio.create_task(self._generate_life_async(now, date))
-                self._life_gen_tasks[date] = task
-                self._bg_tasks.track(task, f"life:{date}")
-                task.add_done_callback(
-                    lambda t, d=date: self._life_gen_tasks.pop(d, None)
-                )
-            except RuntimeError:
-                self._life_generating = False
-        return None  # 生成中：本条消息只跳过时段行，时间/间隙照常注入
+        """取当日生活线；没有则触发后台生成，失败超限回退模板。"""
+        return _life_timeline_svc.ensure_life_state(
+            self, now, max_auto_failures=_LIFE_MAX_AUTO_FAILURES
+        )
 
     async def _generate_life_async(self, now, date: str) -> None:
-        """后台生成当日生活时间线（单实例防并发，成败更新失败计数）。"""
-        # v3.9.5：并发防护移到 _ensure_life_state 的创建点（按日期单飞 +
-        # 置位先行）；日更循环直接 await 本函数，无需重复守卫。
-        self._life_generating = True
-        try:
-            state = await self._generate_life_state(now, date)
-            if state is not None:
-                self._life_failures.pop(date, None)
-            else:
-                self._life_failures[date] = self._life_failures.get(date, 0) + 1
-        finally:
-            self._life_generating = False
+        """后台生成当日生活时间线。"""
+        await _life_timeline_svc.generate_life_async(self, now, date)
 
     async def _generate_life_state(self, now, date: str, extra: str | None = None) -> LifeState | None:
-        """用 LLM 生成当日生活时间线并落盘；失败返回 None。"""
-        # v3.4.3 修复：生成前先归档（存储日期 ≠ 目标日期时把前一日挪入 history）。
-        # 此前只有"重启后首条消息触发"路径归档，00:05 日更路径直接覆盖当日文件，
-        # 导致 history/ 恒空、跨天连贯性失效、前一日时间线丢失。放在 history
-        # 读取之前，使昨日摘要能进入本次生成提示词；同日重生成时为 no-op。
-        if self._life_store is not None:
-            try:
-                self._life_store.archive_before_generation(date)
-            except Exception as e:  # noqa: BLE001
-                logger.warning(f"[Humanizer] 生活时间线归档失败（忽略）: {e}")
-        history = (
-            self._life_store.get_recent_history(date, limit=3)
-            if self._life_store is not None
-            else []
+        """用 LLM 生成当日生活时间线并落盘。"""
+        return await _life_timeline_svc.generate_life_state(
+            self, now, date, extra=extra
         )
-        persona = await self._get_life_persona()
-        prompt = self._build_life_prompt(date, persona, history, extra)
-        text = await self._call_llm_for_timeline(prompt)
-        if not text:
-            return None
-        data = extract_json_object(text)
-        if not isinstance(data, dict):
-            return None
-        state = LifeState.from_dict(data)
-        if state is None or state.status != "ok" or state.date != date:
-            return None
-        state.generated_at = now.strftime("%Y-%m-%d %H:%M")
-        self._life_state_cache[date] = state
-        if self._life_store is not None:
-            self._life_store.set(state)
-        logger.info(f"[Humanizer] 已生成 {date} 生活时间线（{len(state.timeline)} 条）")
-        return state
 
     async def _get_life_persona(self) -> str:
-        """获取生活时间线生成用的人设（会话无关，退默认人设；失败空串由模板兜底）。"""
-        pm = getattr(self.context, "persona_manager", None)
-        if pm is None:
-            return ""
-        try:
-            result = await pm.get_default_persona_v3()
-        except Exception:  # noqa: BLE001
-            return ""
-        text = self._persona_prompt_text(result)
-        return text if text else ""
+        """获取生活时间线生成用的人设。"""
+        return await _life_timeline_svc.get_life_persona(self)
 
     @staticmethod
     def _persona_prompt_text(persona) -> str:
-        if isinstance(persona, dict):
-            return str(persona.get("prompt") or persona.get("system_prompt") or "").strip()
-        if persona is not None:
-            return str(
-                getattr(persona, "prompt", "") or getattr(persona, "system_prompt", "") or ""
-            ).strip()
-        return ""
+        return _life_timeline_svc.persona_prompt_text(persona)
 
     def _build_life_prompt(self, date: str, persona: str, history, extra: str | None = None) -> str:
-        """组装生活时间线生成提示词（内置模板 / 自定义模板占位符替换）。"""
-        hist_lines = []
-        for st in history[-3:]:
-            slots = "；".join(f"{e.time}{e.schedule}" for e in st.timeline[:8])
-            hist_lines.append(f"[{st.date}] {st.schedule_summary or ''} {slots}")
-        history_text = "\n".join(hist_lines) if hist_lines else "（无，首次生成）"
-        persona_text = persona.strip() if persona else "（未配置，按普通年轻人的日常生成）"
-        extra_text = (extra or "").strip()
-        # 配置模板：留空→内置；包含 {date} 视为自定义，否则回退内置（防缺失关键约束）
-        tpl = str(self._life("prompt_template", "") or "").strip()
-        if not tpl:
-            use_builtin = True
-        elif "{date}" not in tpl:
-            logger.warning("[Humanizer] prompt_template 缺少 {date} 占位符，已回退内置模板")
-            use_builtin = True
-        else:
-            use_builtin = False
-        if use_builtin:
-            return (
-                "你为一个聊天机器人角色规划“今天的一天生活时间线”，用于对话时作为背景状态。\n\n"
-                f"角色设定：\n{persona_text}\n\n"
-                f"日期：{date}\n\n"
-                f"最近几天的生活（保持连贯、有变化，不要照抄）：\n{history_text}\n\n"
-                "要求：\n"
-                "1. 只输出一个 JSON 对象，不要输出任何其他文字，不要用 markdown 代码块。\n"
-                '2. 结构：{"date": "YYYY-MM-DD", "schedule_summary": "一句话概括今天", '
-                '"timeline": [{"time": "...", "schedule": "...", "mood": "...", '
-                '"location": "...", "note": "..."}]}\n'
-                "3. date 必须等于上面的日期；timeline 至少 5 条、从凌晨到深夜覆盖全天。\n"
-                '4. time 用 "HH:MM-HH:MM"（如 "08:00-12:00"）或自然时段名'
-                "（凌晨/早上/上午/中午/下午/傍晚/晚上/深夜）。\n"
-                "5. schedule 是简短的名词短语（在做什么）；mood/location/note 可选、简短自然。\n"
-                "6. 生活平凡真实、贴合角色设定；不要出现任何对话对象，"
-                "不要编排与用户的约定或互动。"
-                + (f"\n\n附加约束：\n{extra_text}" if extra_text else "")
-            )
-        # 占位符替换：{date}/{persona}/{history}/{extra}，未知占位符保持不变
-        table = {"date": date, "persona": persona_text, "history": history_text, "extra": extra_text}
-
-        def _sub(m):
-            key = m.group(1)
-            return table.get(key, m.group(0))
-
-        import re as _re
-
-        return _re.sub(r"\{([a-z_]+)\}", _sub, tpl)
+        """组装生活时间线生成提示词。"""
+        return _life_timeline_svc.build_life_prompt(self, date, persona, history, extra)
 
     async def _call_llm_for_timeline(self, prompt: str) -> str:
-        """调用 LLM 生成生活时间线；失败/超时返回空串（不抛异常）。
-
-        extract_model 为空时跟随当前会话（日更无会话时退第一个可用 provider）。
-        """
-        # 日更/对话触发均无会话上下文，umo 传 None 走默认 provider 解析。
-        provider_id = await self._resolve_aux_provider_id(None)
-        if not provider_id:
-            logger.warning("[Humanizer] 无可用 LLM 提供商，跳过生活时间线生成")
-            return ""
-        configured = str(self._life("extract_model", "") or "").strip()
-        configured_provider, configured_model = parse_configured_target(
-            self.context, configured
+        """调用 LLM 生成生活时间线；失败/超时返回空串。"""
+        return await _life_timeline_svc.call_llm_for_timeline(
+            self, prompt, timeout_sec=_LIFE_GEN_TIMEOUT
         )
-        # v4.0 Phase 3：经 invoke_llm 统一参数组装/超时（固定 90s 常量语义不变，
-        # 失败/超时返回空串由调用方走三级模板兜底）。
-        try:
-            resp = await invoke_llm(
-                self.context.llm_generate,
-                prompt=prompt,
-                provider_id=configured_provider or provider_id,
-                model=configured_model,
-                timeout=self._bounded_timeout(_LIFE_GEN_TIMEOUT, fallback=90.0),
-            )
-        except Exception as e:  # noqa: BLE001
-            logger.warning(f"[Humanizer] 生活时间线 LLM 调用失败: {e}")
-            return ""
-        return str(getattr(resp, "completion_text", None) or "").strip()
 
     def _fallback_life_state(self, date: str) -> LifeState:
-        """LLM 生成失败时的模板兜底（内存缓存，不落盘）。
-
-        回退链三级：富格式日程（HH:MM-HH:MM 安排 | 心情:…）→ 基础格式
-        日程（HH:MM 描述，用户在基础模式配置的模板直接复用）→ 全天
-        兜底文案。
-        """
-        cached = self._life_fallback_cache.get(date)
-        if cached is not None:
-            return cached
-        schedule_text = str(self._life("schedule") or "")
-        entries = parse_schedule_template(schedule_text)
-        if not entries:
-            entries = basic_schedule_to_timeline(schedule_text)
-        if not entries:
-            doing = str(self._life("fallback_doing") or "在休息").strip() or "在休息"
-            entries = [TimelineEntry("00:00-24:00", doing, {})]
-        state = LifeState(
-            date=date,
-            schedule_summary=str(self._life("day_note", "") or "").strip(),
-            timeline=entries,
-            status="ok",
-            generated_at="",
-        )
-        self._life_fallback_cache[date] = state
-        return state
+        """LLM 生成失败时的模板兜底（内存缓存，不落盘）。"""
+        return _life_timeline_svc.fallback_life_state(self, date)
 
     async def _life_daily_loop(self):
-        """LLM 生活时间线日更：每天 00:05（北京时间）预生成当日时间线。
-
-        仅 enable_llm_timeline 开启时工作；生成失败计数超限自动回退模板。
-        """
-        while True:
-            try:
-                now = now_cn()
-                target = now.replace(hour=0, minute=5, second=0, microsecond=0)
-                if target <= now:
-                    target += timedelta(days=1)
-                await asyncio.sleep(max(1.0, (target - now).total_seconds()))
-                if not bool(self._life("enable_llm_timeline", False)):
-                    continue
-                now = now_cn()
-                date = now.date().isoformat()
-                cur = self._life_state_cache.get(date)
-                if cur is None and self._life_store is not None:
-                    cur = self._life_store.current_for_date(date)
-                if cur is None:
-                    # v4.3.1：防双生成——懒生成已在跑（慢生成跨 00:05）时
-                    # 跳过本次日更，避免两条 LLM 生成并发写当日时间线。
-                    _existing_gen = self._life_gen_tasks.get(date)
-                    if self._life_generating or (
-                        _existing_gen is not None and not _existing_gen.done()
-                    ):
-                        continue
-                    await self._generate_life_async(now, date)
-            except asyncio.CancelledError:
-                return
-            except Exception as e:  # noqa: BLE001
-                logger.warning(f"[Humanizer] 生活时间线日更循环异常: {e}")
-                await asyncio.sleep(60)
+        """LLM 生活时间线日更：每天 00:05（北京时间）预生成当日时间线。"""
+        await _life_timeline_svc.life_daily_loop(self, now_fn=now_cn)
 
     async def _retrieve_examples(self, event: AstrMessageEvent, profile: dict) -> str:
         """按当前用户消息检索语料池 top-k 片段，渲染为示例段。
@@ -5686,52 +4971,8 @@ class HumanizerPlugin(Star):
     @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command("style_import_colleague")
     async def style_import_colleague(self, event: AstrMessageEvent, arg: str = "") -> None:
-        """导入 colleague-skill 人格产物：/style_import_colleague <风格名> <persona.md|meta.json|目录|粘贴文本>。
-
-        v2.3.0：把 colleague-skill 生成的人物人格（persona.md 五层 + meta.json）
-        转换为 Humanizer 风格档案。文件路径限插件数据目录（同 style_import 安全策略）；
-        传目录时自动读其中的 meta.json + persona.md。
-        """
-        parts = arg.split(maxsplit=1)
-        if len(parts) < 2:
-            await event.send(
-                _plain_chain("用法：/style_import_colleague <风格名> <persona.md|meta.json|目录|粘贴文本>\n"
-                "把 colleague-skill 的人物人格产物转成风格档案。传目录时读取其中的 meta.json + persona.md。")
-            )
-            return
-        name = parts[0].strip()
-        body = parts[1].strip()
-        if self._building:
-            await event.send(_plain_chain("已有提炼任务在运行，请稍后再试。"))
-            return
-
-        # 收集输入：persona 文本 + 可选 meta 文本（目录模式自动组合）
-        persona_text, meta_text = await self._load_colleague_input(body)
-        if not persona_text and not meta_text:
-            await event.send(
-                _plain_chain("未能读取到有效输入。请提供 persona.md 文本/路径，或一个包含 meta.json + persona.md 的目录。")
-            )
-            return
-        meta = parse_colleague_meta(meta_text) if meta_text else None
-        prompt = build_colleague_import_prompt(meta, persona_text, source_note="colleague-skill")
-        await event.send(_plain_chain("正在把 colleague 人格转换为风格档案…"))
-        result = await self._call_llm_for_profile(prompt, event)
-        if result is None:
-            return
-        profile = normalize_profile(result)
-        # 保证 name 与命令一致（转换 prompt 要求 name 留空，由这里强制指定）
-        profile["name"] = name
-        save_profile_file(self._styles_dir, profile)
-        self._set_cfg("active_style", name)
-        await self.config.save_config_async()
-        self._inject_schema_options()
-        await event.send(
-            _plain_chain(f"风格档案「{name}」已从 colleague 人格导入并启用。\n"
-            f"人设：{profile.get('persona', '')}\n"
-            f"口癖：{'、'.join('「' + c + '」' for c in profile.get('catchphrases', [])[:5]) or '无'}\n"
-            f"决策规则 {len(profile.get('decision_rules', []))} 条，人际脚本 {len(profile.get('interaction_scripts', []))} 条，"
-            f"纠错记录 {len(profile.get('corrections', []))} 条。")
-        )
+        """导入 colleague-skill 人格产物（实现下沉 services.style_commands）。"""
+        await _style_commands_svc.cmd_style_import_colleague(self, event, arg)
 
     def _colleague_allow_dirs(self) -> list[str]:
         """colleague 导入允许读取的根目录清单（插件数据目录 + 兼容旧插件目录）。"""
@@ -5748,14 +4989,7 @@ class HumanizerPlugin(Star):
 
     @staticmethod
     def _read_capped(path: str, limit: int = _COLLEAGUE_INPUT_MAX_BYTES) -> str:
-        """读取文本文件并截断到指定字节上限（v2.9.4：防超大文件直进 LLM prompt）。
-
-        v4.0.1：按**字节**截断。原实现 f.read(limit//4) 按字符数读——UTF-8
-        中文常见 3 字节/字，实际只用掉约 3/4 字节预算（偏保守的少读，从未
-        超限）；4 字节字符恰好等于上限。v4.0.2 订正此处描述（初版误写为
-        "可超上限约 1/4"，因果说反）。二进制读 + decode，截断处可能劈开
-        多字节字符，errors="replace" 兜底成替换符。
-        """
+        """读取文本文件并截断到指定字节上限。"""
         try:
             with open(path, "rb") as f:
                 return f.read(int(limit)).decode("utf-8", errors="replace")
@@ -5763,291 +4997,28 @@ class HumanizerPlugin(Star):
             return ""
 
     async def _load_colleague_input(self, body: str) -> tuple[str, str]:
-        """读取 colleague 导入输入，返回 (persona_text, meta_text)。
-
-        支持：目录（读 meta.json + persona.md）、文件路径（插件数据目录内）、
-        或直接粘贴文本（当作 persona 文本处理）。
-
-        v3.0.1 安全加固：目录模式与文件模式同样受"插件数据目录归属校验"
-        （realpath 前缀检查）——此前目录分支可读磁盘任意目录下的固定名文件，
-        绕过数据目录白名单。所有模式均带尺寸上限。
-        """
-        limit = _COLLEAGUE_INPUT_MAX_BYTES
-        allow_dirs = self._colleague_allow_dirs()
-
-        def in_allowed(real_p: str) -> bool:
-            return any(self._is_within_dir(real_p, d) for d in allow_dirs)
-
-        # 目录模式：目录必须位于插件数据目录内；各文件做 realpath + normcase 复核
-        expanded_dir = os.path.expanduser(body.strip())
-        if os.path.isdir(expanded_dir):
-            real_dir = os.path.realpath(expanded_dir)
-            if not in_allowed(real_dir):
-                logger.warning(f"[Humanizer] 拒绝越界 colleague 目录: {body!r}")
-                return "", ""
-            meta_text, persona_text = "", ""
-            for fn in ("meta.json", "persona.md", "persona.txt"):
-                p = os.path.join(expanded_dir, fn)
-                if not os.path.isfile(p):
-                    continue
-                real_p = os.path.realpath(p)
-                if not (self._is_within_dir(real_p, real_dir) and in_allowed(real_p)):
-                    logger.warning(f"[Humanizer] 拒绝越界 colleague 文件: {p!r}")
-                    continue
-                content = self._read_capped(real_p, limit)
-                if fn.startswith("meta"):
-                    meta_text = content
-                else:
-                    persona_text = content
-            return persona_text, meta_text
-        # 文件路径模式：受插件数据目录安全限制
-        candidate = self._resolve_allowed_corpus_path(body)
-        if candidate:
-            content = self._read_capped(candidate, limit)
-            if os.path.basename(candidate).startswith("meta"):
-                return "", content
-            return content, ""
-        # v4.3.13（B-5）：输入明显是文件路径却未通过校验/不存在时，
-        # 拒绝回落为纯文本直接发给 LLM 提炼，避免把路径字面量当人格设定。
-        if self._looks_like_file_path(body):
-            logger.warning(f"[Humanizer] colleague 文件路径不可用或越界，已拒绝按纯文本处理: {body!r}")
-            return "", ""
-        # 纯文本模式：视为 persona 文本（长度按字符近似截断到同上限）
-        if len(body.strip()) > 20:
-            max_chars = max(limit // 4, 1000)
-            return body[:max_chars], ""
-        return "", ""
+        """读取 colleague 导入输入，返回 (persona_text, meta_text)。"""
+        return await _style_commands_svc.load_colleague_input(
+            self, body, max_bytes=_COLLEAGUE_INPUT_MAX_BYTES
+        )
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command("style_correct")
     async def style_correct(self, event: AstrMessageEvent, arg: str = "") -> None:
-        """记录纠错：/style_correct <风格名> <场景>：<错误说法> → <正确说法>。
-
-        v2.3.0：追加一条"TA 绝不会这样说"的纠错记录到档案 corrections，纯规则解析无需 LLM。
-        """
-        parts = arg.split(maxsplit=1)
-        if len(parts) < 2:
-            await event.send(_plain_chain("用法：/style_correct <风格名> <场景>：<错误说法> → <正确说法>"))
-            return
-        name = parts[0].strip()
-        body = parts[1].strip()
-        profile = find_profile(self._styles_dir, name)
-        if profile is None:
-            await event.send(_plain_chain(f"找不到风格 {name!r}。先用 /style_build 或 /style_import_colleague 生成档案。"))
-            return
-        # 解析：<场景>：<错误说法> → <正确说法>
-        scene, wrong, correct = "", "", ""
-        if "→" in body:
-            before, correct = body.rsplit("→", 1)
-            correct = correct.strip()
-            if "：" in before:
-                scene, wrong = before.split("：", 1)
-                scene, wrong = scene.strip(), wrong.strip()
-            elif ":" in before:
-                scene, wrong = before.split(":", 1)
-                scene, wrong = scene.strip(), wrong.strip()
-        if not (scene and wrong and correct):
-            await event.send(_plain_chain("格式无法解析。用：/style_correct <风格名> <场景>：<错误说法> → <正确说法>"))
-            return
-        new_profile, err = add_correction(profile, scene, wrong, correct)
-        if err:
-            await event.send(_plain_chain(f"无法添加纠错记录：{err}"))
-            return
-        save_profile_file(self._styles_dir, new_profile)
-        await event.send(
-            _plain_chain(f"已为「{name}」添加纠错记录（共 {len(new_profile['corrections'])} 条）：\n"
-            f"场景「{scene}」：不说「{wrong}」，应说「{correct}」")
-        )
+        """记录纠错（实现下沉 services.style_commands）。"""
+        await _style_commands_svc.cmd_style_correct(self, event, arg)
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command("style_import")
     async def style_import(self, event: AstrMessageEvent, arg: str = "") -> None:
-        """导入语料：/style_import <文件路径|语料文本>。
-
-        导入的语料进入「用户语料池」，与内置 base 自动合并参与提炼与检索。
-        兼容旧式调用：/style_import <风格名> <文件|文本>（忽略风格名，统一进用户池）。
-        """
-        raw = (arg or "").strip()
-        if not raw:
-            await event.send(
-                _plain_chain("用法：/style_import <文件路径|语料文本>\n"
-                "支持 txt（每行一句）、jsonl、json 数组、csv。")
-            )
-            return
-        # v4.3.2（R3-N1）+ v4.3.13（B-4）：
-        # - 多行粘贴整体作为语料文本；
-        # - 单行 JSON / JSONL（以 [ 或 { 开头）整体作为语料文本，避免 split 破坏空格；
-        # - 旧式 `<风格名> <文件|文本>` 用 maxsplit=1 保留后半段完整空格（如含空格 JSON 数组）。
-        if "\n" in raw or raw.startswith(("[", "{")):
-            body = raw
-        else:
-            parts = raw.split(maxsplit=1)
-            if len(parts) == 2:
-                first = parts[0].strip()
-                rest = parts[1].strip()
-                is_file_like = (
-                    os.path.isfile(os.path.expanduser(first))
-                    or "/" in first
-                    or "\\" in first
-                    or first.lower().endswith((".txt", ".json", ".jsonl", ".csv"))
-                )
-                if not is_file_like and len(first) <= 16 and rest:
-                    body = rest
-                else:
-                    body = raw
-            else:
-                body = raw
-
-        text = body
-        filename = ""
-        # v2.2.2 安全：只允许读取插件数据目录下的文件（拒绝绝对路径/../软链）
-        candidate = self._resolve_allowed_corpus_path(body)
-        if candidate:
-            try:
-                # v4.3.2（P3）：读取上限约 100 万字符，防超大文件无界全读
-                with open(candidate, "r", encoding="utf-8", errors="replace") as f:
-                    text = f.read(1_000_001)
-                filename = os.path.basename(candidate)
-            except OSError as e:
-                await event.send(_plain_chain(f"读取文件失败：{e}"))
-                return
-            if len(text) > 1_000_000:
-                await event.send(
-                    _plain_chain("语料过大（超过约 100 万字符），请拆分后再导入。")
-                )
-                return
-
-        pairs = parse_corpus_text(text, filename)
-        if not pairs:
-            await event.send(_plain_chain("未能从输入中解析出有效对话对（内容过短或格式无法识别）。"))
-            return
-
-        added = append_pairs_to_pool(self._user_corpus_path, pairs)
-        if added == 0:
-            await event.send(
-                _plain_chain(f"没有新增内容（全部重复）。用户语料池当前 {pool_stats(self._user_corpus_path)['pairs']} 对。")
-            )
-            return
-        self._invalidate_kb_index()  # v3.9.5：语料变更即刻失效索引与检索缓存
-        await event.send(
-            _plain_chain(f"已导入 {added} 对到用户语料池（与内置 base 自动结合，共 "
-            f"{pool_stats(self._user_corpus_path)['pairs']} 对）。\n"
-            "用 /style_build <风格名> 提炼，或 /style_refine <风格名> <新语料> 增量融合。")
-        )
+        """导入语料（实现下沉 services.style_commands）。"""
+        await _style_commands_svc.cmd_style_import(self, event, arg)
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command("style_learn")
     async def style_learn(self, event: AstrMessageEvent, arg: str = "") -> None:
-        """从聊天记录学习你的语风：/style_learn [preview|apply N|status]。
-
-        P0 手动模式：只读 AstrBot 会话库，提取**你自己**的 user 消息，清洗后
-        追加到现有 user_corpus.jsonl；不新增配置键、不调用 LLM。
-        """
-        parts = arg.split()
-        mode = parts[0].lower() if parts else "preview"
-        limit = 100
-        if mode == "apply" and len(parts) >= 2:
-            try:
-                limit = max(1, min(500, int(parts[1])))
-            except (TypeError, ValueError):
-                await event.send(_plain_chain("数量需为 1–500 的整数。"))
-                return
-        if mode not in ("preview", "apply", "status"):
-            await event.send(
-                _plain_chain(
-                    "用法：/style_learn [preview|apply N|status]\n"
-                    "preview=预览可学习条数；apply=写入语料池；status=看池子状态。"
-                )
-            )
-            return
-
-        try:
-            from astrbot.core.utils.astrbot_path import get_astrbot_data_path
-
-            db_path = os.path.join(get_astrbot_data_path(), "data_v4.db")
-        except Exception:  # noqa: BLE001
-            await event.send(_plain_chain("取不到 AstrBot 数据目录，无法读取会话库。"))
-            return
-
-        try:
-            platform = str(event.get_platform_name() or "")
-        except Exception:  # noqa: BLE001
-            platform = ""
-        try:
-            sender = str(event.get_sender_id() or "")
-        except Exception:  # noqa: BLE001
-            sender = ""
-        if not sender:
-            await event.send(_plain_chain("取不到发送者 ID，无法定位你的聊天记录。"))
-            return
-
-        pairs = collect_pairs_from_db(
-            db_path,
-            user_id_like=sender,
-            platform_id=platform,
-            conversation_limit=20,
-            pair_limit=200,
-        )
-        if not pairs and platform:
-            # 平台名与库里的 platform_id 偶尔不一致时，退回按发送者匹配。
-            pairs = collect_pairs_from_db(
-                db_path,
-                user_id_like=sender,
-                conversation_limit=20,
-                pair_limit=200,
-            )
-        if not pairs:
-            await event.send(
-                _plain_chain(
-                    "没有找到可学习的私聊记录。\n"
-                    "当前 P0 只支持私聊；群聊消息无法区分发言人，暂不采集。"
-                )
-            )
-            return
-
-        fresh = filter_new_pairs(self._user_corpus_path, pairs)
-        total_stats = summarize_pairs(pairs)
-        fresh_stats = summarize_pairs(fresh)
-        duplicate = len(pairs) - len(fresh)
-        pool = pool_stats(self._user_corpus_path)
-
-        if mode == "preview":
-            await event.send(
-                _plain_chain(
-                    f"扫描到 {total_stats['count']} 对私聊消息（平均 "
-                    f"{total_stats['avg_len']} 字，短句 {total_stats['short']} 条）；"
-                    f"语料池已有 {duplicate} 条重复，可新增 {fresh_stats['count']} 条。\n"
-                    f"当前用户语料池：{pool.get('pairs', 0)} 对。\n"
-                    "发送 /style_learn apply [数量] 写入（默认 100，最多 500）。"
-                )
-            )
-            return
-
-        if mode == "status":
-            await event.send(
-                _plain_chain(
-                    f"用户语料池：{pool.get('pairs', 0)} 对；"
-                    f"本次可新增 {fresh_stats['count']} 条（已去重）。\n"
-                    "预览：/style_learn　写入：/style_learn apply 100"
-                )
-            )
-            return
-
-        selected = fresh[:limit]
-        added = append_learned_pairs(self._user_corpus_path, selected)
-        if added == 0:
-            await event.send(_plain_chain("没有新增内容（全部重复）。"))
-            return
-        self._invalidate_kb_index()
-        await event.send(
-            _plain_chain(
-                f"已从聊天记录学习 {added} 对（本次上限 {limit}），"
-                f"用户语料池共 {pool_stats(self._user_corpus_path).get('pairs', 0)} 对。\n"
-                "语料已参与下一次风格指纹；要更新静态风格档案可再发 /style_build <风格名>。\n"
-                # v4.3.1（S3）：语料全局用途警示（仅文案，不加命令/键）
-                "提示：学到的语料会作为风格示例用于所有会话（含群聊），请确认内容可公开。"
-            )
-        )
+        """从聊天记录学习语风（实现下沉 services.style_commands）。"""
+        await _style_commands_svc.cmd_style_learn(self, event, arg)
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command("style_build")
@@ -6071,142 +5042,20 @@ class HumanizerPlugin(Star):
 
     async def _build_profile(self, name: str, n: int, reply_to: AstrMessageEvent | None,
                              pool_name: str | None = None) -> None:
-        """从「有效语料」采样 n 句 → LLM 提炼档案 → 保存。
-
-        有效语料 = 内置 base 池 + 用户导入池 合并（用户语料优先采样）；
-        用户导入的语料与插件本体语料始终结合参与提炼。
-        pool_name 参数保留仅为兼容旧调用，实际始终使用有效语料。
-        """
-        base = read_pool(os.path.join(self._corpora_dir, "base.jsonl"))
-        user = read_pool(self._user_corpus_path)
-        sampled = sample_merged(base, user, n * 2)  # 行数 = 句子数（user/assistant 各算一句）
-        sentences = [r.get("content", "") for r in sampled if r.get("content", "").strip()]
-        if len(sentences) < 4:
-            if reply_to:
-                await reply_to.send(_plain_chain("有效语料太少了（不足 4 句），无法提炼。"))
-            return
-        prompt = build_extract_prompt(sentences)
-        result = await self._call_llm_for_profile(prompt, reply_to)
-        if result is None:
-            return
-        profile = normalize_profile(result)
-        # 保证 name 与命令一致（LLM 可能起别的名）
-        profile["name"] = name
-        save_profile_file(self._styles_dir, profile)
-        self._set_cfg("active_style", name)
-        await self.config.save_config_async()
-        # v2.8：统计——风格提炼成功一次
-        self._bump_stats("style_built")
-        # 刷新配置界面的风格下拉（新风格立即可选）
-        self._inject_schema_options()
-        if reply_to:
-            await reply_to.send(
-                _plain_chain(f"风格档案「{name}」已生成并启用（基于有效语料）。\n"
-                f"人设：{profile.get('persona', '')}\n"
-                f"口癖：{'、'.join('「' + c + '」' for c in profile.get('catchphrases', [])[:5]) or '无'}\n"
-                "用 /style_list 查看所有档案。")
-            )
+        """从「有效语料」采样 n 句 → LLM 提炼档案 → 保存（下沉 services.style_commands）。"""
+        await _style_commands_svc.build_profile(
+            self, name, n, reply_to, pool_name=pool_name
+        )
 
     async def _maybe_auto_build_default(self) -> None:
-        """首次使用确保有可用风格（语料驱动为主体）。
-
-        优先级：
-        1. 已有启用风格 → 不动
-        2. styles/ 已有档案（如随插件分发的语料预提炼档案）→ 直接启用，不重复调 LLM
-        3. 都没有 → 从内置语料池 base 自动提炼「默认风格」
-        无论成败只尝试一次（本次运行不再重试，避免反复消耗 LLM）。
-        """
-        if self._auto_built:
-            return
-        self._auto_built = True
-        try:
-            if not self._cfg("auto_build_default", True):
-                return
-            if str(self._cfg("active_style") or "").strip():
-                return  # 已有启用风格（升级用户），不覆盖
-            # v4.3.13（B-3）：用户关闭 active_style_autofallback 并清空 active_style 时，
-            # 尊重"停用风格注入"意图，重启不得自动回写首个风格并落盘。
-            if not self._cfg("active_style_autofallback", True):
-                return
-            names = list_profile_names(self._styles_dir)
-            if names:
-                # 已有档案（随插件分发的语料预提炼档案）：直接启用
-                self._set_cfg("active_style", names[0])
-                await self.config.save_config_async()
-                self._inject_schema_options()
-                logger.info(f"[HumanStyle] 已启用现有风格档案: {names[0]}")
-                return
-            pool_path = os.path.join(self._corpora_dir, "base.jsonl")
-            stats = pool_stats(pool_path)
-            if stats["empty"] and pool_stats(self._user_corpus_path)["empty"]:
-                return
-            logger.info("[HumanStyle] 首次使用：正在用有效语料自动提炼默认风格…")
-            await self._build_profile("默认风格", n=50, reply_to=None)
-            logger.info("[HumanStyle] 默认风格已自动生成并启用")
-        except Exception as e:  # noqa: BLE001
-            logger.warning(f"[HumanStyle] 自动提炼默认风格失败: {e}")
+        """首次使用确保有可用风格（下沉 services.style_commands）。"""
+        await _style_commands_svc.maybe_auto_build_default(self)
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command("style_refine")
     async def style_refine(self, event: AstrMessageEvent, arg: str = "") -> None:
-        """增量融合：/style_refine <风格名> <新语料文件|文本>。旧档案 + 新语料 → 融合版。"""
-        parts = arg.split(maxsplit=1)
-        if len(parts) < 2:
-            await event.send(_plain_chain("用法：/style_refine <风格名> <新语料文件|文本>。"))
-            return
-        name = parts[0].strip()
-        body = parts[1].strip()
-        profile = find_profile(self._styles_dir, name)
-        if profile is None:
-            await event.send(_plain_chain(f"找不到风格 {name!r}。先用 /style_build 或 /style_import 生成档案。"))
-            return
-        text = body
-        filename = ""
-        # v2.2.2 安全：只允许读取插件数据目录下的文件（拒绝绝对路径/../软链）
-        candidate = self._resolve_allowed_corpus_path(body)
-        if candidate:
-            try:
-                with open(candidate, "r", encoding="utf-8", errors="replace") as f:
-                    text = f.read()
-                filename = os.path.basename(candidate)
-            except OSError as e:
-                await event.send(_plain_chain(f"读取文件失败：{e}"))
-                return
-        pairs = parse_corpus_text(text, filename)
-        if not pairs:
-            await event.send(_plain_chain("未能从输入中解析出有效对话对。"))
-            return
-        # v2.2.2：先检查提炼任务占用，再消费语料——避免"任务被拒但新语料
-        # 已入池"，用户重试时报"全部重复"。
-        if self._building:
-            await event.send(_plain_chain("已有提炼任务在运行，请稍后再试。"))
-            return
-        # 新语料并入用户语料池（与 base 结合，之后全量重建也包含它）
-        append_pairs_to_pool(self._user_corpus_path, pairs)
-        self._invalidate_kb_index()  # v3.9.5：语料变更即刻失效索引与检索缓存
-        # 采样新语料句子
-        all_new = []
-        for u, a in pairs:
-            all_new.append(u)
-            all_new.append(a)
-        import random as _random
-        rng = _random.Random(42)
-        sentences = rng.sample(all_new, min(60, len(all_new)))
-        prompt = build_refine_prompt(profile, sentences)
-        await event.send(_plain_chain("正在融合新旧语料，生成更新后的风格档案…"))
-        result = await self._call_llm_for_profile(prompt, event)
-        if result is None:
-            return
-        new_profile = normalize_profile(result)
-        new_profile["name"] = name
-        save_profile_file(self._styles_dir, new_profile)
-        self._set_cfg("active_style", name)
-        await self.config.save_config_async()
-        await event.send(
-            _plain_chain(f"风格档案「{name}」已融合更新。\n"
-            f"人设：{new_profile.get('persona', '')}\n"
-            f"口癖：{'、'.join('「' + c + '」' for c in new_profile.get('catchphrases', [])[:5]) or '无'}")
-        )
+        """增量融合（实现下沉 services.style_commands）。"""
+        await _style_commands_svc.cmd_style_refine(self, event, arg)
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command("style_index")

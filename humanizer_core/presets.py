@@ -11,10 +11,17 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 
-# 时间感知：simple=只保留 gap + 生活状态；standard=加节奏/连续性/历法；
-# full=再加双向最后发言。
+# 时间感知：minimal=仅保留沉默时长（关闭虚拟日程/节奏/历法，适合搭配独立记忆插件）；
+# simple=只保留 gap + 生活状态；standard=加节奏/连续性/历法；full=再加双向最后发言。
 TIME_MODES: dict[str, dict[str, Any]] = {
     "custom": {},
+    "minimal": {
+        "rhythm_enable": False,
+        "continuity_inject": False,
+        "include_calendar": False,
+        "include_last_chat": False,
+        "enable_life": False,
+    },
     "simple": {
         "rhythm_enable": False,
         "continuity_inject": False,
@@ -65,6 +72,39 @@ PROACTIVE_PRESETS: dict[str, dict[str, Any]] = {
     "clingy": {
         "proactive_followup_enable": True,
         "proactive_pout_on_unanswered": True,
+    },
+}
+
+# 发送节奏预设（v4.3.14）：把打字延迟 + 自适应防抖的 7 个常用时间阈值收敛成 1 个旋钮；
+# custom（默认）不做任何覆盖，完全尊重已保存细分参数。
+TYPING_PRESETS: dict[str, dict[str, Any]] = {
+    "custom": {},
+    "snappy": {
+        "delay_min": 0.5,
+        "delay_max": 4.0,
+        "debounce_time": 1.5,
+        "enable_adaptive_debounce": True,
+        "adaptive_min_wait": 0.8,
+        "adaptive_max_wait": 3.5,
+        "adaptive_max_total_wait": 8.0,
+    },
+    "natural": {
+        "delay_min": 1.5,
+        "delay_max": 10.0,
+        "debounce_time": 2.0,
+        "enable_adaptive_debounce": True,
+        "adaptive_min_wait": 1.0,
+        "adaptive_max_wait": 6.0,
+        "adaptive_max_total_wait": 12.0,
+    },
+    "unhurried": {
+        "delay_min": 2.5,
+        "delay_max": 15.0,
+        "debounce_time": 3.5,
+        "enable_adaptive_debounce": True,
+        "adaptive_min_wait": 2.0,
+        "adaptive_max_wait": 9.0,
+        "adaptive_max_total_wait": 20.0,
     },
 }
 
@@ -119,6 +159,7 @@ _DOMAIN_TABLES: dict[str, Mapping[str, Mapping[str, Any]]] = {
     "time": TIME_MODES,
     "emotion": EMOTION_MODES,
     "proactive": PROACTIVE_PRESETS,
+    "typing": TYPING_PRESETS,
 }
 
 
@@ -326,6 +367,7 @@ __all__ = [
     "PROFILES",
     "PROACTIVE_PRESETS",
     "TIME_MODES",
+    "TYPING_PRESETS",
     "covered_keys",
     "explain_override",
     "preset_value",

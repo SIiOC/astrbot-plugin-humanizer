@@ -363,11 +363,12 @@
         "default": "custom",
         "options": [
           "custom",
+          "minimal",
           "simple",
           "standard",
           "full"
         ],
-        "hint": "custom=按下面各细分开关（默认）；simple=只保留间隙+生活状态；standard=+节奏/连续性/历法；full=+双向间隔。档位只覆盖读取，不改写已保存配置。"
+        "hint": "custom=按下面各细分开关（默认）；minimal=极简（只保留沉默时长，关闭虚拟日程/节奏/历法，适合搭配独立记忆插件）；simple=只保留间隙+生活状态；standard=+节奏/连续性/历法；full=+双向间隔。档位只覆盖读取，不改写已保存配置。"
       }
     }
   },
@@ -603,6 +604,18 @@
     "hint": "消息发送行为：极简补足式打字延迟（3 参数）、QQ 输入状态（仅私聊 aiocqhttp）、消息防抖（合并连续消息）与发送纪律（防双发）。",
     "obvious_hint": true,
     "items": {
+      "typing_preset": {
+        "description": "发送节奏预设",
+        "type": "string",
+        "default": "custom",
+        "options": [
+          "custom",
+          "snappy",
+          "natural",
+          "unhurried"
+        ],
+        "hint": "一个旋钮统一管理打字延迟与自适应防抖的 7 项核心等待阈值：custom=按下方细分参数（默认）；snappy=快节奏秒回感；natural=自然聊天节奏；unhurried=慢热从容。只覆盖读取，不改写已保存细分配置。"
+      },
       "enable": {
         "description": "启用打字延迟",
         "type": "bool",

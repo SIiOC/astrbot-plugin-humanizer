@@ -85,9 +85,12 @@ class TestKbReliability(unittest.TestCase):
         self.assertIn("index_fresh", src, "就绪短路必须先过指纹新鲜度")
 
     def test_invalidation_wired(self):
-        tree = _parse()
-        for fname in ("style_import", "style_refine"):
-            self.assertIn("_invalidate_kb_index", ast.dump(_find_func(tree, fname)))
+        # v4.3.14：风格命令实现下沉 services/style_commands.py；main 保留薄入口。
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(root, "services", "style_commands.py"), encoding="utf-8") as f:
+            svc_tree = ast.parse(f.read())
+        for fname in ("cmd_style_import", "cmd_style_refine"):
+            self.assertIn("_invalidate_kb_index", ast.dump(_find_func(svc_tree, fname)))
 
     def test_style_index_keeps_marker_clear_and_no_discard(self):
         # v4.0：状态清理收口到 KBService.forget（清就绪表 + rerank 对账标记 +
@@ -113,7 +116,11 @@ class TestRetrieveCacheWiring(unittest.TestCase):
 class TestTaskLifecycle(unittest.TestCase):
 
     def test_life_date_single_flight(self):
-        fn = _find_func(_parse(), "_ensure_life_state")
+        # v4.3.14：时间线生命周期下沉 services/life_timeline.py::ensure_life_state。
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(root, "services", "life_timeline.py"), encoding="utf-8") as f:
+            svc_tree = ast.parse(f.read())
+        fn = _find_func(svc_tree, "ensure_life_state")
         src = ast.dump(fn)
         self.assertIn("_life_gen_tasks", src)
         self.assertIn("_bg_tasks", src)
@@ -227,7 +234,11 @@ class TestReviewFixes(unittest.TestCase):
 
 
     def test_pipeline_timeout_marks_failure(self):
-        src = self._src("_generate_proactive_reply")
+        # v4.3.14：主动 Agent Pipeline 实现下沉 services/proactive_delivery.py。
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(root, "services", "proactive_delivery.py"), encoding="utf-8") as f:
+            delivery_tree = ast.parse(f.read())
+        src = ast.dump(_find_func(delivery_tree, "generate_proactive_reply"))
         self.assertIn("_humanizer_pipeline_failed", src, "超时须标记失败")
         caller = self._src("_proactive_chat")
         self.assertIn("_humanizer_pipeline_failed", caller, "调用方须读取标记")

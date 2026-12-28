@@ -1,152 +1,246 @@
 <template>
   <n-spin :show="loading">
     <template v-if="!loading">
-      <!-- ① 语料：统计 + 导入（风格由「有效语料」提炼而来） -->
-      <n-card title="语料" embedded>
-        <template #header-extra>
-          <span class="step-hint">第一步 · 说话风格由「有效语料」提炼而来，先在这里积累对话语料</span>
-        </template>
+      <n-alert v-if="loadError" type="error" :bordered="false" class="mb-4">
+        {{ loadError }}（以下统计或档案列表可能不完整）
+      </n-alert>
 
+      <!-- ① 顶部语料概览 + 主操作栏 -->
+      <section class="hz-section">
         <div class="mini-stats">
-          <StatCard class="mini" icon="lucide:user" tone="pink" label="用户语料" :value="`${corpus.user?.pairs ?? 0} 对`" :delay="0" />
-          <StatCard class="mini" icon="lucide:package" tone="cyan" label="内置语料" :value="`${corpus.builtin?.pairs ?? 0} 对`" :delay="60" />
-          <StatCard class="mini" icon="lucide:layers" tone="violet" label="有效语料（合并）" :value="`${corpus.effective?.pairs ?? 0} 对`" :delay="120" />
+          <StatCard class="mini" icon="lucide:user" label="用户语料" :value="`${corpus.user?.pairs ?? 0} 对`" :delay="0" />
+          <StatCard class="mini" icon="lucide:package" label="内置语料" :value="`${corpus.builtin?.pairs ?? 0} 对`" :delay="60" />
+          <StatCard class="mini" icon="lucide:layers" label="有效语料（合并）" :value="`${corpus.effective?.pairs ?? 0} 对`" :delay="120" />
         </div>
 
-        <n-alert v-if="loadError" type="error" :bordered="false" style="margin-top: 12px">
-          {{ loadError }}（上方语料计数按 0 显示，不代表真实值）
-        </n-alert>
-
-          <n-upload
-            ref="uploadRef"
-            accept=".txt,.json,.jsonl,.csv"
-            :max="1"
-            :default-upload="false"
-            :show-file-list="false"
-            @change="onFileChange"
-          >
-          <n-upload-dragger>
-            <div class="upload-inner">
-              <Icon icon="lucide:upload-cloud" style="font-size: 30px; color: var(--hz-pink)" />
-              <p class="upload-title">拖拽语料文件到这里，或点击选择</p>
-              <p class="upload-sub">支持 .txt / .json / .jsonl / .csv，10MB 以内，自动识别格式并去重</p>
-            </div>
-          </n-upload-dragger>
-        </n-upload>
-
-        <div v-if="uploadFile" class="file-chip">
-          <Icon icon="lucide:file-text" class="file-chip-icon" />
-          <span class="file-chip-name">{{ uploadFile.name }}</span>
-          <span class="file-chip-size">{{ fmtSize(uploadFile.size) }}</span>
-          <n-button size="tiny" quaternary circle title="移除" @click="clearFile">
-            <Icon icon="lucide:x" style="font-size: 14px" />
-          </n-button>
-        </div>
-        <div style="margin-top: 10px">
-          <n-button type="primary" :loading="uploading" :disabled="!uploadFile" @click="doUpload">
-            上传并导入
-          </n-button>
+        <div class="toolbar">
+          <div class="toolbar-copy">
+            <span class="sk-serif toolbar-title">风格曲谱库</span>
+            <span class="toolbar-sub">点击任意档案卡片打开右侧抽屉，支持一键切换与「TA 绝不会这样说」定向纠错</span>
+          </div>
+          <div class="toolbar-actions">
+            <n-button type="primary" size="small" @click="showImportModal = true">
+              导入语料
+            </n-button>
+            <n-button size="small" tertiary @click="showGenerateModal = true">
+              + 生成风格档案
+            </n-button>
+            <n-button size="small" quaternary @click="openDrawerFor(current || (styles[0]?.name ?? ''))">
+              快速纠错
+            </n-button>
+          </div>
         </div>
 
-        <n-divider style="margin: 12px 0 8px">
-          <span class="divider-text">或粘贴文本</span>
-        </n-divider>
-
-        <n-input
-          v-model:value="corpusText"
-          type="textarea"
-          :autosize="{ minRows: 3, maxRows: 8 }"
-          placeholder="粘贴对话语料：每行一句（txt 格式），或 JSON/JSONL/CSV。内容仅用于本地提炼说话风格，提炼时采样片段会发送给 LLM。"
-        />
-        <div style="margin-top: 10px">
-          <n-button type="primary" ghost :loading="importing" :disabled="!corpusText.trim()" @click="doImport">
-            导入文本
-          </n-button>
-        </div>
-
-        <n-alert v-if="lastImport" :type="lastImport.ok ? 'success' : 'error'" :bordered="false" style="margin-top: 12px">
+        <n-alert v-if="lastImport" :type="lastImport.ok ? 'success' : 'error'" :bordered="false" class="mt-3">
           {{ lastImport.text }}
         </n-alert>
-      </n-card>
+      </section>
 
-      <!-- ② 生成风格档案 -->
-      <n-card title="生成风格档案" embedded class="mt-4">
-        <template #header-extra>
-          <span class="step-hint">第二步 · 语料够了就可以提炼说话风格</span>
-        </template>
-        <n-space vertical>
-          <n-space align="center">
-            <n-input v-model:value="genName" placeholder="风格名（如：我的风格）" style="width: 220px" />
-            <n-radio-group v-model:value="genSource">
-              <n-radio value="corpus">从语料提炼</n-radio>
-              <n-radio value="colleague">从人格文本导入</n-radio>
-            </n-radio-group>
-          </n-space>
-
-          <n-input
-            v-if="genSource === 'colleague'"
-            v-model:value="genBody"
-            type="textarea"
-            :autosize="{ minRows: 4, maxRows: 8 }"
-            placeholder="粘贴 persona.md 全文（或 meta.json），或填写插件数据目录内文件/目录路径"
-          />
-          <n-text v-else depth="3" style="font-size: 12px">
-            从上方「有效语料」采样提炼说话风格，生成后自动启用。
-          </n-text>
-
-          <div>
-            <n-button type="primary" :loading="generating" :disabled="!genName.trim()" @click="doGenerate">
-              生成并启用
-            </n-button>
-            <n-text v-if="genSource === 'colleague'" depth="3" style="font-size: 12px; margin-left: 10px">
-              文件输入限插件数据目录内（安全策略）。生成会调用一次 LLM。
-            </n-text>
+      <!-- ② 风格曲谱画廊（替代旧版堆叠长表） -->
+      <section class="hz-section">
+        <div v-if="styles.length" class="style-gallery">
+          <div
+            v-for="(row, idx) in styles"
+            :key="row.name"
+            class="style-card hz-lift hz-reveal sk-staff-bg"
+            :class="{ active: row.name === current, 'sk-filigree': row.name === current }"
+            :style="{ animationDelay: `${idx * 45}ms` }"
+            @click="openDrawerFor(row.name)"
+          >
+            <div class="style-card-top">
+              <span class="opus-tag">Op.{{ String(idx + 1).padStart(2, '0') }}</span>
+              <n-tag v-if="row.name === current" size="small" round type="primary">
+                正在演奏 · 启用中
+              </n-tag>
+              <n-tag v-else size="small" round>
+                备选曲谱
+              </n-tag>
+            </div>
+            <h3 class="style-card-name sk-serif">{{ row.name }}</h3>
+            <p class="style-card-desc">
+              {{ row.name === current ? '当前所有对话均按此说话风格进行检索与润色注入。' : '点击打开抽屉查看操作、切换启用或追加定向纠错。' }}
+            </p>
+            <div class="style-card-foot">
+              <span class="style-card-link">展开详情与纠错 →</span>
+              <n-button
+                v-if="row.name !== current"
+                size="tiny"
+                tertiary
+                type="primary"
+                @click.stop="useStyle(row.name)"
+              >
+                直接启用
+              </n-button>
+            </div>
           </div>
-        </n-space>
-      </n-card>
+        </div>
 
-      <!-- ③ 风格档案列表 -->
-      <n-card title="风格档案" embedded class="mt-4">
-        <template #header-extra>
-          <span class="step-hint">第三步 · 查看与切换已生成的档案</span>
-        </template>
-        <n-data-table
-          :columns="columns"
-          :data="styles"
-          :pagination="{ pageSize: 10 }"
-          :bordered="false"
-          size="small"
-        />
-      </n-card>
-
-      <!-- ④ 记录纠错 -->
-      <n-card title="记录纠错" embedded class="mt-4">
-        <template #header-extra>
-          <span class="step-hint">持续调教：「TA 绝不会这样说」</span>
-        </template>
-        <n-space vertical>
-          <n-input v-model:value="correctName" placeholder="风格名" style="width: 220px" />
-          <n-input
-            v-model:value="correctBody"
-            type="textarea"
-            :autosize="{ minRows: 2, maxRows: 4 }"
-            placeholder="格式：场景：错误说法 → 正确说法（如：打招呼：在吗 → 直接说事）"
-          />
-          <n-button :loading="correcting" :disabled="!correctName.trim() || !correctBody.trim()" @click="doCorrect">
-            追加纠错记录
-          </n-button>
-        </n-space>
-      </n-card>
+        <n-card v-else class="sk-filigree">
+          <div class="empty-gallery">
+            <p class="sk-serif empty-title">曲谱架还是空的</p>
+            <p class="empty-sub">先导入几段聊天语料（或直接使用内置 520 条精选语料），即可一键提炼说话风格。</p>
+            <div class="empty-actions">
+              <n-button type="primary" size="small" @click="showGenerateModal = true">立即生成第一套风格</n-button>
+              <n-button size="small" tertiary @click="showImportModal = true">导入自己的语料</n-button>
+            </div>
+          </div>
+        </n-card>
+      </section>
     </template>
   </n-spin>
+
+  <!-- 抽屉：风格切换 + 定向纠错 -->
+  <n-drawer v-model:show="drawerOpen" :width="420" placement="right">
+    <n-drawer-content :title="drawerStyle ? `曲谱详情 · ${drawerStyle}` : '记录纠错'" closable>
+      <div class="drawer-body">
+        <div v-if="drawerStyle" class="drawer-status">
+          <div class="drawer-status-row">
+            <span class="sk-serif drawer-style-name">{{ drawerStyle }}</span>
+            <n-tag v-if="drawerStyle === current" size="small" round type="primary">当前启用</n-tag>
+            <n-tag v-else size="small" round>未启用</n-tag>
+          </div>
+          <n-button
+            v-if="drawerStyle !== current"
+            type="primary"
+            size="small"
+            block
+            @click="useStyle(drawerStyle)"
+          >
+            切换并启用这套风格
+          </n-button>
+        </div>
+
+        <div class="drawer-section">
+          <h4 class="sk-serif drawer-sec-title">记录纠错 · 「TA 绝不会这样说」</h4>
+          <p class="drawer-sec-hint">
+            填写目标风格名与纠错规则，系统会在后续生成中避开错误口吻。
+          </p>
+          <n-space vertical :size="10">
+            <n-input v-model:value="correctName" placeholder="风格名" />
+            <n-input
+              v-model:value="correctBody"
+              type="textarea"
+              :autosize="{ minRows: 3, maxRows: 6 }"
+              placeholder="格式：场景：错误说法 → 正确说法（如：打招呼：在吗 → 直接说事）"
+            />
+            <n-button
+              type="primary"
+              :loading="correcting"
+              :disabled="!correctName.trim() || !correctBody.trim()"
+              @click="doCorrect"
+            >
+              追加纠错记录
+            </n-button>
+          </n-space>
+        </div>
+      </div>
+    </n-drawer-content>
+  </n-drawer>
+
+  <!-- 弹窗：导入语料（拖拽上传 + 粘贴文本） -->
+  <n-modal v-model:show="showImportModal" preset="card" title="导入对话语料" class="action-modal">
+    <n-space vertical :size="12">
+      <n-upload
+        ref="uploadRef"
+        accept=".txt,.json,.jsonl,.csv"
+        :max="1"
+        :default-upload="false"
+        :show-file-list="false"
+        @change="onFileChange"
+      >
+        <n-upload-dragger>
+          <div class="upload-inner">
+            <Icon icon="lucide:upload-cloud" style="font-size: 30px; color: var(--hz-pink)" />
+            <p class="upload-title">拖拽语料文件到这里，或点击选择</p>
+            <p class="upload-sub">支持 .txt / .json / .jsonl / .csv，10MB 以内，自动识别格式并去重</p>
+          </div>
+        </n-upload-dragger>
+      </n-upload>
+
+      <div v-if="uploadFile" class="file-chip">
+        <Icon icon="lucide:file-text" class="file-chip-icon" />
+        <span class="file-chip-name">{{ uploadFile.name }}</span>
+        <span class="file-chip-size">{{ fmtSize(uploadFile.size) }}</span>
+        <n-button size="tiny" quaternary circle title="移除" @click="clearFile">
+          <Icon icon="lucide:x" style="font-size: 14px" />
+        </n-button>
+      </div>
+      <div>
+        <n-button type="primary" :loading="uploading" :disabled="!uploadFile" @click="doUpload">
+          上传并导入
+        </n-button>
+      </div>
+
+      <n-divider style="margin: 6px 0">
+        <span class="divider-text">或粘贴文本</span>
+      </n-divider>
+
+      <n-input
+        v-model:value="corpusText"
+        type="textarea"
+        :autosize="{ minRows: 3, maxRows: 8 }"
+        placeholder="粘贴对话语料：每行一句（txt 格式），或 JSON/JSONL/CSV。内容仅用于本地提炼说话风格，提炼时采样片段会发送给 LLM。"
+      />
+      <div>
+        <n-button type="primary" ghost :loading="importing" :disabled="!corpusText.trim()" @click="doImport">
+          导入文本
+        </n-button>
+      </div>
+    </n-space>
+  </n-modal>
+
+  <!-- 弹窗：生成风格档案 -->
+  <n-modal v-model:show="showGenerateModal" preset="card" title="生成风格档案" class="action-modal">
+    <n-space vertical :size="12">
+      <n-input v-model:value="genName" placeholder="风格名（如：我的风格）" />
+      <n-radio-group v-model:value="genSource">
+        <n-radio value="corpus">从语料提炼</n-radio>
+        <n-radio value="colleague">从人格文本导入</n-radio>
+      </n-radio-group>
+
+      <n-input
+        v-if="genSource === 'colleague'"
+        v-model:value="genBody"
+        type="textarea"
+        :autosize="{ minRows: 4, maxRows: 8 }"
+        placeholder="粘贴 persona.md 全文（或 meta.json），或填写插件数据目录内文件/目录路径"
+      />
+      <n-text v-else depth="3" style="font-size: 12px">
+        从当前「有效语料」采样提炼说话风格，生成后自动启用。
+      </n-text>
+
+      <div>
+        <n-button type="primary" :loading="generating" :disabled="!genName.trim()" @click="doGenerate">
+          生成并启用
+        </n-button>
+        <n-text v-if="genSource === 'colleague'" depth="3" style="font-size: 12px; margin-left: 10px">
+          文件输入限插件数据目录内（安全策略）。生成会调用一次 LLM。
+        </n-text>
+      </div>
+    </n-space>
+  </n-modal>
 </template>
 
 <script setup lang="ts">
-import { h, onMounted, ref } from 'vue'
-import type { DataTableColumns } from 'naive-ui'
+import { onMounted, ref } from 'vue'
 import {
-  NAlert, NButton, NCard, NDataTable, NDivider, NInput, NRadio, NRadioGroup,
-  NSpace, NSpin, NTag, NText, NUpload, NUploadDragger, useMessage,
+  NAlert,
+  NButton,
+  NCard,
+  NDivider,
+  NDrawer,
+  NDrawerContent,
+  NInput,
+  NModal,
+  NRadio,
+  NRadioGroup,
+  NSpace,
+  NSpin,
+  NTag,
+  NText,
+  NUpload,
+  NUploadDragger,
+  useMessage,
 } from 'naive-ui'
 import { Icon } from '@iconify/vue'
 import StatCard from '@/components/StatCard.vue'
@@ -159,8 +253,13 @@ const loading = ref(true)
 const styles = ref<any[]>([])
 const current = ref('')
 const corpus = ref<any>({})
-// v4.1.9：读取失败时显示错误条——此前只弹 toast，语料计数会伪装成 0 对
 const loadError = ref('')
+
+// 弹窗与抽屉状态
+const showImportModal = ref(false)
+const showGenerateModal = ref(false)
+const drawerOpen = ref(false)
+const drawerStyle = ref('')
 
 // —— 语料导入状态 ——
 const corpusText = ref('')
@@ -179,9 +278,14 @@ const correctName = ref('')
 const correctBody = ref('')
 const correcting = ref(false)
 
+function openDrawerFor(name: string) {
+  drawerStyle.value = name
+  if (name) correctName.value = name
+  drawerOpen.value = true
+}
+
 function clearFile() {
   uploadFile.value = null
-  // n-upload 内部 fileList 不受控——不显式清空，max=1 会让第二次选文件被静默丢弃
   uploadRef.value?.clear()
 }
 
@@ -197,38 +301,10 @@ function fmtSize(bytes: number): string {
   return `${v.toFixed(v >= 100 ? 0 : 1)} ${units[i]}`
 }
 
-const columns: DataTableColumns<any> = [
-  { title: '名称', key: 'name' },
-  {
-    title: '当前',
-    key: 'current',
-    width: 80,
-    render: row => (row.name === current.value ? h(NTag, { type: 'primary', size: 'small' }, { default: () => '启用' }) : null),
-  },
-  {
-    title: '操作',
-    key: 'actions',
-    width: 120,
-    render: row =>
-      h(
-        NButton,
-        {
-          size: 'small',
-          quaternary: true,
-          type: 'primary',
-          disabled: row.name === current.value,
-          onClick: () => useStyle(row.name),
-        },
-        { default: () => '切换' },
-      ),
-  },
-]
-
 async function load() {
   loading.value = true
   loadError.value = ''
   try {
-    // 两路数据独立成败：一路失败不应丢掉另一路（Promise.all 会一损俱损）
     const [stylesRes, corpusRes] = await Promise.allSettled([
       apiGet('styles'),
       apiGet('corpus'),
@@ -287,6 +363,7 @@ async function doGenerate() {
       message.success('风格档案已生成并启用: ' + genName.value.trim())
       genName.value = ''
       genBody.value = ''
+      showGenerateModal.value = false
       await load()
     } else {
       message.error('生成失败: ' + ((res && res.error) || '未知错误'))
@@ -325,7 +402,6 @@ function onFileChange(options: { fileList?: Array<{ file?: File | null; status?:
   if (f && f.size > 10 * 1024 * 1024) {
     message.error('文件超过 10MB 上限')
     uploadFile.value = null
-    // 超限文件必须从内部列表清掉：max=1 下残留会让上传区永久禁用（死锁）
     uploadRef.value?.clear()
     return
   }
@@ -344,6 +420,7 @@ async function doUpload() {
       }
       uploadFile.value = null
       uploadRef.value?.clear()
+      showImportModal.value = false
       await load()
     } else {
       lastImport.value = { ok: false, text: '上传导入失败：' + ((res && res.error) || '未知错误') }
@@ -364,6 +441,7 @@ async function doImport() {
     if (res && res.ok) {
       lastImport.value = { ok: true, text: `已从粘贴文本导入 ${res.inserted} 对对话。` }
       corpusText.value = ''
+      showImportModal.value = false
       await load()
     } else {
       lastImport.value = { ok: false, text: '文本导入失败：' + ((res && res.error) || '未知错误') }
@@ -381,19 +459,17 @@ onMounted(load)
 </script>
 
 <style scoped>
-.mt-4 {
-  margin-top: 20px;
+.mb-4 {
+  margin-bottom: 16px;
 }
-.step-hint {
-  font-size: 12px;
-  color: var(--hz-text-3);
+.mt-3 {
+  margin-top: 12px;
 }
-/* 三枚语料统计瓷贴（共享 StatCard，紧凑档） */
 .mini-stats {
   display: flex;
   gap: 14px;
   flex-wrap: wrap;
-  margin-bottom: 16px;
+  margin-bottom: 18px;
 }
 .mini-stats .mini {
   flex: 1;
@@ -403,7 +479,165 @@ onMounted(load)
   font-size: 24px;
   margin-top: 10px;
 }
-/* 上传拖拽区：深灰虚线，hover 品牌粉 */
+.toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 14px 18px;
+  border-radius: var(--hz-radius-card);
+  background: var(--hz-card);
+  border: 1px solid var(--hz-hairline);
+}
+.toolbar-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.toolbar-title {
+  font-size: 17px;
+  color: var(--hz-text);
+}
+.toolbar-sub {
+  font-size: 12.5px;
+  color: var(--hz-text-3);
+}
+.toolbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+/* 风格曲谱画廊 */
+.style-gallery {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 16px;
+}
+.style-card {
+  padding: 18px 20px;
+  border-radius: var(--hz-radius-card);
+  background: var(--hz-card);
+  border: 1px solid var(--hz-hairline);
+  box-shadow: var(--hz-shadow-card);
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.style-card.active {
+  border-color: var(--hz-gold-border);
+}
+.style-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.opus-tag {
+  font-family: var(--hz-mono);
+  font-size: 11.5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--hz-gold-soft);
+  color: var(--hz-gold);
+}
+.style-card-name {
+  margin: 2px 0 0;
+  font-size: 19px;
+  color: var(--hz-text);
+  word-break: break-word;
+}
+.style-card-desc {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--hz-text-2);
+  flex: 1;
+}
+.style-card-foot {
+  padding-top: 10px;
+  border-top: 1px solid var(--hz-hairline);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.style-card-link {
+  font-size: 12px;
+  color: var(--hz-pink);
+  font-weight: 500;
+}
+
+.empty-gallery {
+  text-align: center;
+  padding: 26px 12px;
+}
+.empty-title {
+  margin: 0;
+  font-size: 18px;
+  color: var(--hz-text);
+}
+.empty-sub {
+  margin: 8px 0 16px;
+  font-size: 13px;
+  color: var(--hz-text-3);
+}
+.empty-actions {
+  display: flex;
+  justify-content: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+/* 抽屉与弹窗 */
+.drawer-body {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+.drawer-status {
+  padding: 14px;
+  border-radius: 12px;
+  background: var(--hz-card-2);
+  border: 1px solid var(--hz-hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.drawer-status-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.drawer-style-name {
+  font-size: 17px;
+  color: var(--hz-text);
+}
+.drawer-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.drawer-sec-title {
+  margin: 0;
+  font-size: 15px;
+  color: var(--hz-text);
+}
+.drawer-sec-hint {
+  margin: 0 0 4px;
+  font-size: 12.5px;
+  color: var(--hz-text-3);
+  line-height: 1.55;
+}
+.action-modal {
+  max-width: 580px;
+  width: 92vw;
+}
+
 :deep(.n-upload-dragger) {
   border-radius: var(--hz-radius-card);
   background: var(--hz-card-2);
@@ -412,7 +646,7 @@ onMounted(load)
 }
 :deep(.n-upload-dragger:hover) {
   border-color: var(--hz-pink);
-  background: rgba(164, 85, 43, 0.06);
+  background: var(--hz-pink-soft);
 }
 .upload-inner {
   display: flex;
@@ -425,16 +659,17 @@ onMounted(load)
   font-size: 14px;
   font-weight: 600;
   color: var(--hz-text);
+  margin: 0;
 }
 .upload-sub {
   font-size: 12px;
   color: var(--hz-text-3);
+  margin: 0;
 }
 .divider-text {
   font-size: 12px;
   color: var(--hz-text-3);
 }
-/* 待上传文件条：粉调软底 */
 .file-chip {
   display: flex;
   align-items: center;
@@ -442,8 +677,7 @@ onMounted(load)
   padding: 10px 14px;
   border-radius: var(--hz-radius-ctl);
   background: var(--hz-pink-soft);
-  border: 1px solid rgba(164, 85, 43, 0.24);
-  margin-top: 10px;
+  border: 1px solid var(--hz-gold-border);
 }
 .file-chip-icon {
   font-size: 18px;

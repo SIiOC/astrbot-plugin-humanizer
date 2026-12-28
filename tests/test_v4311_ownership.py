@@ -68,11 +68,17 @@ class TestMainOwnershipWiring(unittest.TestCase):
             self.src = f.read()
 
     def test_life_state_labels_explicit_owner(self):
-        self.assertIn('"你自己当前时段"', self.src)
-        self.assertIn('"你自己当前状态"', self.src)
+        # v4.3.14：生活状态标签下沉 services/life_timeline.py。
+        with open(
+            os.path.join(_ROOT, "services", "life_timeline.py"), encoding="utf-8"
+        ) as f:
+            life_src = f.read()
+        self.assertIn('"你自己当前时段"', life_src)
+        self.assertIn('"你自己当前状态"', life_src)
         # 旧的无主语标签不得再作为返回值出现
+        self.assertNotIn('return text, "当前时段"', life_src)
+        self.assertNotIn('self._life_block(), "当前状态"', life_src)
         self.assertNotIn('return text, "当前时段"', self.src)
-        self.assertNotIn('self._life_block(), "当前状态"', self.src)
 
     def test_gap_off_path_includes_guard(self):
         # v4.3.13（A-3）：移除 enable_gap=False 的早退分支后，所有非空状态行统一经

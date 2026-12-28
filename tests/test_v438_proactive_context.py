@@ -61,9 +61,10 @@ def test_extract_last_messages_skips_proactive_marker():
 
 def test_main_persona_call_supports_new_host_signature():
     """宿主 4.30 的 resolve_selected_persona 只接受 umo/platform_name（关键字）。"""
-    source = (_ROOT / "main.py").read_text(encoding="utf-8")
+    # v4.3.14：主动人设解析下沉 services/proactive_delivery.py。
+    source = (_ROOT / "services" / "proactive_delivery.py").read_text(encoding="utf-8")
     assert "except TypeError:" in source
     assert "resolve_selected_persona(" in source
     # 新签名优先：不得只剩旧签名调用
-    new_call = "resolve_selected_persona(\n                    umo=umo, platform_name=platform_name\n                )"
+    new_call = "resolve_selected_persona(\n                umo=umo, platform_name=platform_name\n            )"
     assert new_call in source

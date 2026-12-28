@@ -173,7 +173,7 @@ onMounted(loadSessions)
 }
 .bubble-ai {
   background: var(--hz-pink-soft);
-  border: 1px solid rgba(164, 85, 43, 0.26);
+  border: 1px solid var(--hz-gold-border);
   border-bottom-right-radius: 6px;
 }
 .bubble-head {

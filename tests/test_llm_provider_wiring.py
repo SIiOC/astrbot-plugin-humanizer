@@ -97,10 +97,21 @@ class TestAuxProviderWiring(unittest.TestCase):
     def test_fixed_sites_reference_resolver(self):
         """v4.28 必填键防护：辅助 LLM 站点必须保留 `_resolve_aux_provider_id` 回退。
 
-        v4.1.0 移除应声虫复读后，仅承诺簿复核站点仍在。
+        v4.3.14：`_call_llm_for_timeline` 下沉到 `services/life_timeline.py::call_llm_for_timeline`。
         """
-        for fname in ("_call_llm_for_timeline", "_call_llm_for_profile"):
-            func = _find_func(self.tree, fname)
+        life_svc_path = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "services",
+            "life_timeline.py",
+        )
+        with open(life_svc_path, encoding="utf-8") as f:
+            life_tree = ast.parse(f.read())
+        targets = (
+            (life_tree, "call_llm_for_timeline"),
+            (self.tree, "_call_llm_for_profile"),
+        )
+        for tree, fname in targets:
+            func = _find_func(tree, fname)
             names = {
                 n.attr if isinstance(n, ast.Attribute) else getattr(n, "id", "")
                 for n in ast.walk(func)

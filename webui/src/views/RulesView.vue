@@ -14,6 +14,31 @@
         </n-space>
       </section>
 
+      <section v-if="qcByRule.length" class="hz-section qc-summary">
+        <n-card size="small" title="运行期质检命中排行（仅观测，不改写）">
+          <n-space :size="8" wrap>
+            <n-tag
+              v-for="item in qcByRule.slice(0, 8)"
+              :key="item.id"
+              size="small"
+              round
+              type="warning"
+            >
+              {{ item.name }} · {{ item.hits }} 次
+            </n-tag>
+          </n-space>
+          <div v-if="qcRecent.length" class="qc-recent">
+            <div v-for="(row, idx) in qcRecent.slice(0, 5)" :key="idx" class="qc-recent-row">
+              <span class="qc-recent-time">{{ fmtTime(row.ts) }}</span>
+              <n-tag size="tiny" round type="warning">
+                {{ (row.rules || []).map((r: any) => r.name).join(' / ') }}
+              </n-tag>
+              <span class="qc-recent-excerpt">{{ row.excerpt }}</span>
+            </div>
+          </div>
+        </n-card>
+      </section>
+
       <section class="rules-filter">
         <n-radio-group v-model:value="filter" size="small">
           <n-radio-button value="all">全部</n-radio-button>
@@ -49,6 +74,14 @@
               <span class="rule-name">{{ rule.name }}</span>
               <n-tag v-if="rule.severity" size="small" round>{{ rule.severity }}</n-tag>
               <n-tag v-if="rule.builtin" size="small" round type="default">内置</n-tag>
+              <n-tag
+                v-if="rule.type === 'qc' && qcHitsFor(rule.id) > 0"
+                size="small"
+                round
+                type="warning"
+              >
+                命中 {{ qcHitsFor(rule.id) }} 次
+              </n-tag>
             </div>
             <n-space align="center" :size="8">
               <n-switch
@@ -149,6 +182,25 @@ const loadError = ref('')
 const keyword = ref('')
 const filter = ref<'all' | 'inject' | 'qc' | 'disabled'>('all')
 const rules = ref<any[]>([])
+const qcByRule = ref<any[]>([])
+const qcRecent = ref<any[]>([])
+const qcHitsMap = computed(() => {
+  const m: Record<string, number> = {}
+  for (const item of qcByRule.value) {
+    if (item && item.id) m[String(item.id)] = Number(item.hits) || 0
+  }
+  return m
+})
+function qcHitsFor(id: string): number {
+  return qcHitsMap.value[String(id)] || 0
+}
+function fmtTime(ts: number): string {
+  if (!ts) return ''
+  const d = new Date(ts * 1000)
+  const hh = String(d.getHours()).padStart(2, '0')
+  const mm = String(d.getMinutes()).padStart(2, '0')
+  return `${hh}:${mm}`
+}
 
 const draft = reactive({
   name: '',
@@ -191,8 +243,11 @@ async function load() {
   loadError.value = ''
   try {
     const res: any = await apiGet('rules')
-    if (res && res.ok) rules.value = res.rules || []
-    else {
+    if (res && res.ok) {
+      rules.value = res.rules || []
+      qcByRule.value = res.qc?.by_rule || []
+      qcRecent.value = res.qc?.recent || []
+    } else {
       loadError.value = '规则读取失败：' + ((res && res.error) || '未知错误')
       message.error(loadError.value)
     }
@@ -287,6 +342,34 @@ onMounted(load)
 }
 .rules-filter {
   margin-bottom: 16px;
+}
+.qc-summary {
+  margin-bottom: 14px;
+}
+.qc-recent {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--hz-hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.qc-recent-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 12.5px;
+}
+.qc-recent-time {
+  color: var(--hz-text-3);
+  font-family: var(--hz-mono, monospace);
+  font-size: 11.5px;
+}
+.qc-recent-excerpt {
+  color: var(--hz-text-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .rules-empty {
   padding: 60px 0;

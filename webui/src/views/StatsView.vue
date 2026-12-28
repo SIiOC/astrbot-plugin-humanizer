@@ -1,7 +1,20 @@
 <template>
   <n-spin :show="loading">
     <template v-if="!loading">
-      <n-grid :cols="4" responsive="screen" item-responsive :x-gap="16" :y-gap="24">
+      <!-- 顶部 3 项关键比率高亮卡 -->
+      <section class="ratio-strip hz-reveal">
+        <div v-for="r in ratioCards" :key="r.label" class="ratio-card sk-filigree">
+          <div class="ratio-head">
+            <span class="ratio-label">{{ r.label }}</span>
+            <span class="ratio-badge">{{ r.badge }}</span>
+          </div>
+          <div class="ratio-val sk-serif">{{ r.value }}</div>
+          <div class="ratio-sub">{{ r.sub }}</div>
+        </div>
+      </section>
+
+      <!-- 全量计数四列卡片网格 -->
+      <n-grid :cols="4" responsive="screen" item-responsive :x-gap="16" :y-gap="20">
         <n-grid-item span="4 s:2 m:1" v-for="(s, i) in stats" :key="s.label">
           <StatCard v-bind="s" :delay="i * 25" />
         </n-grid-item>
@@ -40,6 +53,45 @@ const loading = ref(true)
 const resetting = ref(false)
 const statsData = ref<any>({})
 const loadError = ref('')
+
+function pct(num: number, den: number): string {
+  if (!den) return '—'
+  return `${Math.round((num / den) * 100)}%`
+}
+
+const ratioCards = computed(() => {
+  const d = statsData.value
+  const qcChecked = Number(d.qc_checked) || 0
+  const qcHits = Number(d.qc_hits) || 0
+  const typingApplied = Number(d.typing_delay_applied) || 0
+  const typingSkipped = Number(d.typing_delay_skipped) || 0
+  const proSent = Number(d.proactive_sent) || 0
+  const proFail =
+    (Number(d.proactive_failed) || 0) +
+    (Number(d.proactive_timeout) || 0) +
+    (Number(d.proactive_model_error) || 0)
+
+  return [
+    {
+      label: '质检命中率',
+      badge: '表达洁癖',
+      value: pct(qcHits, qcChecked),
+      sub: `命中 ${qcHits} / 检查 ${qcChecked} 条消息`,
+    },
+    {
+      label: '主动发送成功率',
+      badge: '主动节律',
+      value: pct(proSent, proSent + proFail),
+      sub: `成功 ${proSent} · 失败/超时 ${proFail}`,
+    },
+    {
+      label: '打字延迟自然覆盖',
+      badge: '拟人节拍',
+      value: pct(typingSkipped, typingApplied + typingSkipped),
+      sub: `补零 ${typingSkipped} · 额外等待 ${typingApplied}`,
+    },
+  ]
+})
 
 const stats = computed(() => [
   { label: '规则清理命中', value: String(statsData.value.rules_hit ?? 0), icon: 'lucide:broom', tone: 'blue' },
@@ -103,6 +155,54 @@ onMounted(load)
 </script>
 
 <style scoped>
+.ratio-strip {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 16px;
+  margin-bottom: 22px;
+}
+@media (max-width: 760px) {
+  .ratio-strip {
+    grid-template-columns: 1fr;
+  }
+}
+.ratio-card {
+  padding: 18px 20px;
+  border-radius: var(--hz-radius-card);
+  background: var(--hz-card);
+  border: 1px solid var(--hz-hairline);
+  box-shadow: var(--hz-shadow-card);
+}
+.ratio-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.ratio-label {
+  font-size: 13px;
+  color: var(--hz-text-2);
+}
+.ratio-badge {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--hz-gold-soft);
+  color: var(--hz-gold);
+}
+.ratio-val {
+  font-size: 30px;
+  font-weight: 600;
+  color: var(--hz-text);
+  margin-top: 8px;
+  font-variant-numeric: tabular-nums;
+}
+.ratio-sub {
+  font-size: 12px;
+  color: var(--hz-text-3);
+  margin-top: 4px;
+}
+
 .stats-hint {
   margin-top: 12px;
 }
@@ -113,7 +213,6 @@ onMounted(load)
   gap: 8px;
   margin-top: 16px;
 }
-/* v4.8.1 自检：网格子项默认 min-width:auto，窄屏会把页面撑宽 */
 :deep(.n-grid-item) {
   min-width: 0;
 }

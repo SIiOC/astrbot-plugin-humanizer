@@ -764,6 +764,7 @@ class HumanizerWebAPI:
         triggers = view.get("triggers", {}) or {}
         unanswered = view.get("unanswered", {}) or {}
         last_user_ts = view.get("last_user_ts", {}) or {}
+        recent_sent_map = view.get("recent_sent", {}) or {}
         # v4.1.9：勿扰/活跃窗口判定只算一次，状态与暂停原因共用同一口径
         now_dt = _dt.datetime.now()
         try:
@@ -798,6 +799,22 @@ class HumanizerWebAPI:
                     paused_reason = ""
                 last_ts = last_user_ts.get(umo, 0)
                 silence_hours = max(round((now - last_ts) / 3600), 0) if last_ts else 0
+                recent_rows = []
+                for it in (recent_sent_map.get(umo) or [])[-3:]:
+                    if not isinstance(it, dict):
+                        continue
+                    it_ts = float(it.get("ts") or 0.0)
+                    recent_rows.append(
+                        {
+                            "ts": it_ts,
+                            "time": (
+                                _dt.datetime.fromtimestamp(it_ts).strftime("%m-%d %H:%M")
+                                if it_ts > 0
+                                else "-"
+                            ),
+                            "text": str(it.get("text") or ""),
+                        }
+                    )
                 rows.append(
                     {
                         "umo": umo,
@@ -809,6 +826,8 @@ class HumanizerWebAPI:
                         ),
                         "unanswered": unanswered_n,
                         "silence_hours": silence_hours,
+                        "last_sent": recent_rows[-1]["text"] if recent_rows else "",
+                        "recent_sent": recent_rows,
                     }
                 )
         except Exception as e:  # noqa: BLE001
@@ -929,10 +948,14 @@ class HumanizerWebAPI:
         return _parse_conversation_history(conv.history)
 
     async def get_rules(self) -> Any:
-        """真人感规则列表（v3.5.2）。"""
+        """真人感规则列表（v3.5.2）+ 运行期 QC 规则级命中聚合。"""
         from astrbot.api.web import json_response
 
-        return json_response({"ok": True, "rules": self.plugin.web_rules_list()})
+        qc_fn = getattr(self.plugin, "web_qc_summary", None)
+        qc = qc_fn() if callable(qc_fn) else {"by_rule": [], "recent": []}
+        return json_response(
+            {"ok": True, "rules": self.plugin.web_rules_list(), "qc": qc}
+        )
 
     async def post_rules(self) -> Any:
         """规则增删改（v3.5.2）：action=add/delete/enable/disable。"""

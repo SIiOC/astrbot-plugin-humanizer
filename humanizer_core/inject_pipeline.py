@@ -20,8 +20,9 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
-from typing import Any, Iterable
+from typing import Any, Iterable, Mapping
 
 # 合法落点（与 main._apply_injection 的分支一一对应）
 PLACEMENT_SYSTEM = "system"
@@ -166,6 +167,40 @@ MAX_CHARS_BY_NAME: dict[str, int] = {
 
 TRUNCATE_MARK = "…"
 
+# 每轮跨项总字符预算（live 全开实测 ~3.5k–3.7k 字；4500 字给正常轮留 ~20%
+# 余量，绝不误伤常规配置，但兜底拦住大档案 + 多规则 + 长示例叠加膨胀）。
+TOTAL_INJECT_BUDGET = 4500
+
+# 低优先级项压缩后剩余空间不足此阈值时直接跳过，避免给模型塞半截废话。
+MIN_TRIM_KEEP_CHARS = 60
+
+# 跨项总预算超限时的裁剪顺序（从低优先级到高优先级依次让出空间）：
+# 优先保发送纪律/当前情绪/核心风格，先裁检索示例与语言趋同观察。
+TRIM_ORDER: tuple[str, ...] = (
+    "examples",
+    "lang",
+    "rules",
+    "time",
+    "style",
+    "emotion",
+    "discipline",
+)
+
+# 闭合围栏行（如「【/人类对话风格】」「【/参考示例】」），截断时尽量保留，
+# 避免破掉数据围栏。
+_CLOSING_FENCE_RE = re.compile(r"^【/[^】\n]{1,32}】$")
+
+
+def _split_closing_fence(text: str) -> tuple[str, str]:
+    """若文本末非空行是闭合围栏标签，返回 (正文, 闭合行)；否则 (原文本, "")。"""
+    stripped = text.rstrip("\n")
+    if not stripped:
+        return text, ""
+    body, sep, last = stripped.rpartition("\n")
+    if sep and _CLOSING_FENCE_RE.match(last.strip()):
+        return body, last.strip()
+    return text, ""
+
 
 def _resolve_budget(
     spec_or_name: Any, budgets: dict[str, int] | None = None
@@ -186,20 +221,109 @@ def clamp_inject_text(
 ) -> str:
     """按注入器预算截断文本；预算未配置/为 0/未超限时原样返回。
 
-    截断优先落在行边界（不把一行切成两半），末尾补 ``…`` 表示被截。
-    v4.3.8 R8-A P1-3 的接入点：main.on_llm_request 取得 text 后、
-    ``_record_inject`` 之前调用一次（统计与注入长度保持同源）。
+    截断优先落在行边界（不把一行切成两半），末尾补 ``…`` 表示被截；
+    若原文末行是 ``【/...】`` 闭合围栏标签且预算足够，则保留闭合行避免围栏残缺。
     """
     if not text:
         return text
     budget = _resolve_budget(spec_or_name, budgets)
     if budget <= 0 or len(text) <= budget:
         return text
+    body, closing = _split_closing_fence(text)
+    if closing and budget > len(closing) + len(TRUNCATE_MARK) + 4:
+        suffix = f"{TRUNCATE_MARK}\n{closing}"
+        avail = budget - len(suffix)
+        cut = body[: max(0, avail)]
+        head, sep, _tail = cut.rpartition("\n")
+        if sep and head.strip():
+            cut = head
+        return cut.rstrip() + suffix
     cut = text[: max(0, budget - len(TRUNCATE_MARK))]
     head, sep, _tail = cut.rpartition("\n")
     if sep and head.strip():
         cut = head
     return cut.rstrip() + TRUNCATE_MARK
+
+
+def apply_turn_budget(
+    produced: Mapping[str, str],
+    *,
+    per_item_budgets: dict[str, int] | None = None,
+    total_budget: int = TOTAL_INJECT_BUDGET,
+    specs: Iterable[InjectorSpec] | None = None,
+    trim_order: Iterable[str] = TRIM_ORDER,
+    min_keep_chars: int = MIN_TRIM_KEEP_CHARS,
+) -> list[dict[str, Any]]:
+    """对单轮所有注入产出执行「单项预算 + 跨项总预算」两阶段约束（纯函数）。
+
+    返回按执行顺序排列的列表，每项为：
+    ``{name, label, placement, record_key, text, raw_chars, chars, budget, truncated, dropped}``。
+    仅包含 ``produced`` 中非空字符串的项；正常轮未超限时零改动透传。
+    """
+    source = INJECTORS if specs is None else order_injectors(specs)
+    items: list[dict[str, Any]] = []
+    by_name: dict[str, dict[str, Any]] = {}
+
+    for spec in source:
+        raw = produced.get(spec.name, "")
+        if not raw:
+            continue
+        item_budget = _resolve_budget(spec, per_item_budgets)
+        clamped = clamp_inject_text(spec, raw, budgets=per_item_budgets)
+        entry = {
+            "name": spec.name,
+            "label": spec.label,
+            "placement": spec.placement,
+            "record_key": spec.record_key,
+            "text": clamped,
+            "raw_chars": len(raw),
+            "chars": len(clamped),
+            "budget": item_budget,
+            "truncated": len(clamped) < len(raw),
+            "dropped": False,
+        }
+        items.append(entry)
+        by_name[spec.name] = entry
+
+    try:
+        cap = int(total_budget or 0)
+    except (TypeError, ValueError):
+        cap = 0
+    if cap <= 0:
+        return items
+
+    total = sum(entry["chars"] for entry in items)
+    if total <= cap:
+        return items
+
+    excess = total - cap
+    order = list(trim_order) + [e["name"] for e in items if e["name"] not in trim_order]
+    for name in order:
+        if excess <= 0:
+            break
+        entry = by_name.get(name)
+        if not entry or not entry["text"]:
+            continue
+        cur_len = entry["chars"]
+        target = cur_len - excess
+        if target < min_keep_chars:
+            entry["text"] = ""
+            entry["chars"] = 0
+            entry["truncated"] = True
+            entry["dropped"] = True
+            excess -= cur_len
+        else:
+            trimmed = clamp_inject_text(
+                name, entry["text"], budgets={name: target}
+            )
+            saved = cur_len - len(trimmed)
+            entry["text"] = trimmed
+            entry["chars"] = len(trimmed)
+            if saved > 0:
+                entry["truncated"] = True
+            excess -= saved
+
+    return items
 
 
 def placement_groups(
@@ -287,11 +411,15 @@ __all__ = [
     "INJECTORS",
     "InjectorSpec",
     "MAX_CHARS_BY_NAME",
+    "MIN_TRIM_KEEP_CHARS",
     "PLACEMENTS",
     "PLACEMENT_SYSTEM",
     "PLACEMENT_TAIL",
     "PLACEMENT_TAIL_OR_SYSTEM",
+    "TOTAL_INJECT_BUDGET",
+    "TRIM_ORDER",
     "TRUNCATE_MARK",
+    "apply_turn_budget",
     "clamp_inject_text",
     "injector_specs",
     "order_injectors",

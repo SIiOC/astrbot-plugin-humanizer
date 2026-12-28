@@ -46,6 +46,7 @@
             连续未回复上限：{{ maxUnansweredText }}。
             未回复间隔放大：{{ scaleText }}。
             未回复小情绪：{{ pout ? '开启' : '关闭' }}（连续未回复时逐次递进语气，用户回复即恢复）。
+            防复读与去套路：自动记住每会话最近 5 条主动消息，生成前提示换开场和句式，发送前拦截高度雷同的复读。
           </p>
         </n-card>
       </div>
@@ -106,6 +107,17 @@ const columns: DataTableColumns<any> = [
     },
   },
   { title: '用户静默', key: 'silence_hours', width: 90 },
+  {
+    title: '最近主动',
+    key: 'last_sent',
+    ellipsis: { tooltip: true },
+    render(row: any) {
+      const list = Array.isArray(row.recent_sent) ? row.recent_sent : []
+      if (!list.length) return '-'
+      const latest = list[list.length - 1]
+      return latest?.text ? `${latest.time !== '-' ? `[${latest.time}] ` : ''}${latest.text}` : '-'
+    },
+  },
 ]
 
 async function load() {

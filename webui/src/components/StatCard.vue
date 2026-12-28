@@ -60,7 +60,7 @@ function go() {
   cursor: pointer;
 }
 .stat-card.clickable:hover {
-  border-color: rgba(164, 85, 43, 0.35);
+  border-color: var(--hz-gold-border);
   transform: translateY(-2px);
 }
 .stat-goto {

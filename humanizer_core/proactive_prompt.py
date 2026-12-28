@@ -119,13 +119,16 @@ def assemble_prompt(
     base: str,
     *,
     topic_block: str = "",
+    recent_avoid_block: str = "",
     emotion_block_text: str = "",
     late_block_text: str = "",
 ) -> str:
-    """顺序拼接主动 prompt：基础 → 话题 → 情绪 → 迟到（空块跳过）。"""
+    """顺序拼接主动 prompt：基础 → 话题 → 防重复 → 情绪 → 迟到（空块跳过）。"""
     prompt = base
     if topic_block:
         prompt = prompt + topic_block
+    if recent_avoid_block:
+        prompt = prompt + recent_avoid_block
     if emotion_block_text:
         prompt = prompt + emotion_block_text
     if late_block_text:
