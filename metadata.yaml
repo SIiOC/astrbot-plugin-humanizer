@@ -119,30 +119,10 @@ display_name: 好想成为人类啊
 short_desc: 自动去除 AI 写作痕迹，让回复更像真人
 astrbot_version: ">=4.5.7,<5"
 # 本插件经 LLM 钩子（on_llm_request / on_llm_response）与通用消息事件工作，
-# 不调用特定平台的私有 API，故声明支持全部适配器（取值须为 ADAPTER_NAME_2_TYPE 的 key）。
-# 平台相关能力（如「对方正在输入」感知）在所选平台不支持时自动静默降级，不影响主功能。
-support_platforms:
-  - aiocqhttp
-  - qq_official
-  - qq_official_webhook
-  - telegram
-  - wecom
-  - wecom_ai_bot
-  - lark
-  - dingtalk
-  - discord
-  - slack
-  - kook
-  - vocechat
-  - weixin_official_account
-  - satori
-  - misskey
-  - line
-  - matrix
-  - weixin_oc
-  - mattermost
-  - webchat
+# 按 AstrBot 官方规范省略 support_platforms 即默认声明支持全平台；
+# 平台相关能力（如「对方正在输入」感知）在不支持的平台上自动静默降级，不影响主功能。
 tags:
+  - 全平台
   - humanize
   - 人性化
   - AI 去痕
