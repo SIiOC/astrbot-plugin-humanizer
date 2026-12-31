@@ -8,9 +8,9 @@
       <!-- ① 顶部语料概览 + 主操作栏 -->
       <section class="hz-section">
         <div class="mini-stats">
-          <StatCard class="mini" icon="lucide:user" label="用户语料" :value="`${corpus.user?.pairs ?? 0} 对`" :delay="0" />
-          <StatCard class="mini" icon="lucide:package" label="内置语料" :value="`${corpus.builtin?.pairs ?? 0} 对`" :delay="60" />
-          <StatCard class="mini" icon="lucide:layers" label="有效语料（合并）" :value="`${corpus.effective?.pairs ?? 0} 对`" :delay="120" />
+          <StatCard class="mini" icon="lucide:user" label="用户语料" :value="`${corpus.user?.pairs ?? 0} 条`" :delay="0" />
+          <StatCard class="mini" icon="lucide:package" label="内置语料" :value="`${corpus.builtin?.pairs ?? 0} 条`" :delay="60" />
+          <StatCard class="mini" icon="lucide:layers" label="有效语料（合并）" :value="`${corpus.effective?.pairs ?? 0} 条`" :delay="120" />
         </div>
 
         <div class="toolbar">
@@ -58,8 +58,11 @@
             </div>
             <h3 class="style-card-name sk-serif">{{ row.name }}</h3>
             <p class="style-card-desc">
-              {{ row.name === current ? '当前所有对话均按此说话风格进行检索与润色注入。' : '点击打开抽屉查看操作、切换启用或追加定向纠错。' }}
+              {{ row.description || row.persona || (row.name === current ? '当前所有对话均按此说话风格进行检索与润色注入。' : '点击打开抽屉查看风格画像、切换启用或管理定向纠错。') }}
             </p>
+            <div v-if="cardChips(row).length" class="style-card-chips">
+              <span v-for="chip in cardChips(row)" :key="chip" class="style-chip">{{ chip }}</span>
+            </div>
             <div class="style-card-foot">
               <span class="style-card-link">展开详情与纠错 →</span>
               <n-button
@@ -89,8 +92,8 @@
     </template>
   </n-spin>
 
-  <!-- 抽屉：风格切换 + 定向纠错 -->
-  <n-drawer v-model:show="drawerOpen" :width="420" placement="right">
+  <!-- 抽屉：风格切换 + 档案画像 + 纠错管理 -->
+  <n-drawer v-model:show="drawerOpen" :width="480" placement="right">
     <n-drawer-content :title="drawerStyle ? `曲谱详情 · ${drawerStyle}` : '记录纠错'" closable>
       <div class="drawer-body">
         <div v-if="drawerStyle" class="drawer-status">
@@ -99,6 +102,10 @@
             <n-tag v-if="drawerStyle === current" size="small" round type="primary">当前启用</n-tag>
             <n-tag v-else size="small" round>未启用</n-tag>
           </div>
+          <p v-if="drawerProfile?.description" class="drawer-desc">{{ drawerProfile.description }}</p>
+          <p v-if="drawerProfile?.persona && drawerProfile.persona !== drawerProfile.description" class="drawer-persona">
+            {{ drawerProfile.persona }}
+          </p>
           <n-button
             v-if="drawerStyle !== current"
             type="primary"
@@ -110,8 +117,68 @@
           </n-button>
         </div>
 
+        <div v-if="drawerProfile && hasProfileDetails" class="drawer-section profile-detail-box">
+          <h4 class="sk-serif drawer-sec-title">风格画像一览</h4>
+          <div v-if="drawerProfile.catchphrases?.length" class="detail-group">
+            <span class="detail-k">常用口癖</span>
+            <div class="detail-tags">
+              <n-tag v-for="(c, i) in drawerProfile.catchphrases.slice(0, 12)" :key="'cp-' + i" size="small" round>
+                {{ c }}
+              </n-tag>
+            </div>
+          </div>
+          <div v-if="drawerProfile.sentence_patterns?.length" class="detail-group">
+            <span class="detail-k">句式习惯</span>
+            <ul class="detail-list">
+              <li v-for="(s, i) in drawerProfile.sentence_patterns.slice(0, 6)" :key="'sp-' + i">{{ s }}</li>
+            </ul>
+          </div>
+          <div v-if="drawerProfile.emotion_expressions?.length" class="detail-group">
+            <span class="detail-k">情绪表达</span>
+            <ul class="detail-list">
+              <li v-for="(e, i) in drawerProfile.emotion_expressions.slice(0, 6)" :key="'em-' + i">{{ e }}</li>
+            </ul>
+          </div>
+          <div v-if="drawerProfile.avoid?.length" class="detail-group">
+            <span class="detail-k">避雷表达</span>
+            <div class="detail-tags">
+              <n-tag v-for="(a, i) in drawerProfile.avoid.slice(0, 10)" :key="'av-' + i" size="small" round type="warning">
+                {{ a }}
+              </n-tag>
+            </div>
+          </div>
+        </div>
+
+        <div v-if="drawerProfile" class="drawer-section">
+          <div class="corr-head">
+            <h4 class="sk-serif drawer-sec-title">已有纠错（{{ drawerCorrections.length }} / 20）</h4>
+          </div>
+          <div v-if="drawerCorrections.length" class="corr-list">
+            <div v-for="(item, idx) in drawerCorrections" :key="idx" class="corr-item">
+              <div class="corr-item-top">
+                <n-tag size="tiny" round type="info">{{ item.scene }}</n-tag>
+                <n-button
+                  size="tiny"
+                  quaternary
+                  type="error"
+                  :loading="deletingCorrIdx === idx"
+                  @click="removeCorrection(idx)"
+                >
+                  删除
+                </n-button>
+              </div>
+              <div class="corr-item-diff">
+                <span class="corr-wrong">{{ item.wrong }}</span>
+                <span class="corr-arrow">→</span>
+                <span class="corr-right">{{ item.correct }}</span>
+              </div>
+            </div>
+          </div>
+          <p v-else class="drawer-sec-hint">还没有纠错记录；在下方追加或到「记录」页对 AI 气泡一键纠错。</p>
+        </div>
+
         <div class="drawer-section">
-          <h4 class="sk-serif drawer-sec-title">记录纠错 · 「TA 绝不会这样说」</h4>
+          <h4 class="sk-serif drawer-sec-title">追加纠错 · 「TA 绝不会这样说」</h4>
           <p class="drawer-sec-hint">
             填写目标风格名与纠错规则，系统会在后续生成中避开错误口吻。
           </p>
@@ -222,7 +289,7 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import {
   NAlert,
   NButton,
@@ -277,6 +344,35 @@ const generating = ref(false)
 const correctName = ref('')
 const correctBody = ref('')
 const correcting = ref(false)
+const deletingCorrIdx = ref<number | null>(null)
+
+const drawerProfile = computed(() =>
+  styles.value.find(s => s.name === drawerStyle.value) || null,
+)
+const drawerCorrections = computed<Array<{ scene: string; wrong: string; correct: string }>>(() =>
+  Array.isArray(drawerProfile.value?.corrections) ? drawerProfile.value.corrections : [],
+)
+const hasProfileDetails = computed(() => {
+  const p = drawerProfile.value
+  if (!p) return false
+  return Boolean(
+    (p.catchphrases && p.catchphrases.length) ||
+    (p.sentence_patterns && p.sentence_patterns.length) ||
+    (p.emotion_expressions && p.emotion_expressions.length) ||
+    (p.avoid && p.avoid.length),
+  )
+})
+
+function cardChips(row: any): string[] {
+  const out: string[] = []
+  const cp = Array.isArray(row?.catchphrases) ? row.catchphrases.length : 0
+  const av = Array.isArray(row?.avoid) ? row.avoid.length : 0
+  const corr = Array.isArray(row?.corrections) ? row.corrections.length : 0
+  if (cp) out.push(`口癖 ${cp}`)
+  if (av) out.push(`避雷 ${av}`)
+  if (corr) out.push(`纠错 ${corr}`)
+  return out
+}
 
 function openDrawerFor(name: string) {
   drawerStyle.value = name
@@ -378,13 +474,20 @@ async function doGenerate() {
 async function doCorrect() {
   correcting.value = true
   try {
+    const targetName = correctName.value.trim()
     const res: any = await apiPost('styles/correct', {
-      name: correctName.value.trim(),
+      name: targetName,
       body: correctBody.value.trim(),
     })
     if (res && res.ok) {
       message.success('纠错记录已追加')
       correctBody.value = ''
+      const hit = styles.value.find(s => s.name === targetName)
+      if (hit && Array.isArray(res.corrections)) {
+        hit.corrections = res.corrections
+      } else {
+        await load()
+      }
     } else {
       message.error('纠错失败: ' + ((res && res.error) || '未知错误'))
     }
@@ -392,6 +495,33 @@ async function doCorrect() {
     message.error('纠错失败: ' + e.message)
   } finally {
     correcting.value = false
+  }
+}
+
+async function removeCorrection(index: number) {
+  if (!drawerStyle.value) return
+  deletingCorrIdx.value = index
+  try {
+    const res: any = await apiPost('styles/correct', {
+      action: 'delete',
+      name: drawerStyle.value,
+      index,
+    })
+    if (res && res.ok) {
+      message.success('已删除该条纠错')
+      const hit = styles.value.find(s => s.name === drawerStyle.value)
+      if (hit && Array.isArray(res.corrections)) {
+        hit.corrections = res.corrections
+      } else {
+        await load()
+      }
+    } else {
+      message.error('删除失败: ' + ((res && res.error) || '未知错误'))
+    }
+  } catch (e: any) {
+    message.error('删除失败: ' + e.message)
+  } finally {
+    deletingCorrIdx.value = null
   }
 }
 
@@ -416,7 +546,7 @@ async function doUpload() {
     if (res && res.ok) {
       lastImport.value = {
         ok: true,
-        text: `已从「${res.filename || uploadFile.value.name}」导入 ${res.inserted} 对对话。`,
+        text: `已从「${res.filename || uploadFile.value.name}」导入 ${res.inserted} 条语料。`,
       }
       uploadFile.value = null
       uploadRef.value?.clear()
@@ -439,7 +569,7 @@ async function doImport() {
   try {
     const res: any = await apiPost('corpus/import', { text: corpusText.value })
     if (res && res.ok) {
-      lastImport.value = { ok: true, text: `已从粘贴文本导入 ${res.inserted} 对对话。` }
+      lastImport.value = { ok: true, text: `已从粘贴文本导入 ${res.inserted} 条语料。` }
       corpusText.value = ''
       showImportModal.value = false
       await load()
@@ -556,6 +686,23 @@ onMounted(load)
   line-height: 1.6;
   color: var(--hz-text-2);
   flex: 1;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.style-card-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.style-chip {
+  font-size: 11px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: var(--hz-card-2);
+  border: 1px solid var(--hz-hairline);
+  color: var(--hz-text-3);
 }
 .style-card-foot {
   padding-top: 10px;
@@ -616,6 +763,90 @@ onMounted(load)
 .drawer-style-name {
   font-size: 17px;
   color: var(--hz-text);
+}
+.drawer-desc,
+.drawer-persona {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--hz-text-2);
+}
+.drawer-persona {
+  color: var(--hz-text-3);
+}
+.profile-detail-box {
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--hz-card-2);
+  border: 1px solid var(--hz-hairline);
+}
+.detail-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 6px;
+}
+.detail-k {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--hz-pink);
+}
+.detail-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.detail-list {
+  margin: 0;
+  padding-left: 16px;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--hz-text-2);
+}
+.corr-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.corr-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.corr-item {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--hz-card-2);
+  border: 1px solid var(--hz-hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.corr-item-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.corr-item-diff {
+  font-size: 12.5px;
+  line-height: 1.55;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+}
+.corr-wrong {
+  color: var(--hz-text-3);
+  text-decoration: line-through;
+}
+.corr-arrow {
+  color: var(--hz-gold);
+  font-weight: 600;
+}
+.corr-right {
+  color: var(--hz-text);
+  font-weight: 500;
 }
 .drawer-section {
   display: flex;

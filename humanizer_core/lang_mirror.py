@@ -339,12 +339,15 @@ def build_lang_mirror_text(
         facts.append("句尾爱用「~」")
 
     pruned = prune_phrases(profile.get("phrase_freq") or {}, PHRASE_PRUNE_MAX)
-    phrases = sorted(
-        ((k, v) for k, v in pruned.items()),
-        key=lambda kv: kv[1] * len(kv[0]),
-        reverse=True,
-    )[: max(1, _as_int(topk or 0))]
-    phrases = [k for k, v in phrases if v >= PHRASE_MIN_FREQ]
+    qualified = [(k, v) for k, v in pruned.items() if v >= PHRASE_MIN_FREQ]
+    phrases = [
+        k
+        for k, _ in sorted(
+            qualified,
+            key=lambda kv: kv[1] * len(kv[0]),
+            reverse=True,
+        )[: max(1, _as_int(topk or 0))]
+    ]
     if phrases:
         facts.append("高频说" + "、".join(f"「{p}」" for p in phrases))
 

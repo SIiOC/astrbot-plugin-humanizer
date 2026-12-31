@@ -33,7 +33,7 @@
           </n-button>
         </div>
         <n-alert type="info" :bordered="false" class="hz-section hz-reveal stats-hint" style="animation-delay: 480ms">
-          计数器持久化在插件数据目录 stats.json，重置后立即写盘。慢思考模型自然耗时通常大于目标打字延迟，因此「打字延迟补零」占多数属于正常现象（不会额外拖慢回复）。
+          计数器保存在插件数据目录 stats.json，重置后会立即清空。思考较慢的模型本身耗时通常已够长，因此「免额外等待」占多数属于正常现象（不会额外拖慢回复）。
         </n-alert>
       </template>
     </template>
@@ -74,41 +74,41 @@ const ratioCards = computed(() => {
   return [
     {
       label: '质检命中率',
-      badge: '表达洁癖',
+      badge: 'AI 味检出',
       value: pct(qcHits, qcChecked),
       sub: `命中 ${qcHits} / 检查 ${qcChecked} 条消息`,
     },
     {
       label: '主动发送成功率',
-      badge: '主动节律',
+      badge: '主动送达',
       value: pct(proSent, proSent + proFail),
       sub: `成功 ${proSent} · 失败/超时 ${proFail}`,
     },
     {
-      label: '打字延迟自然覆盖',
-      badge: '拟人节拍',
+      label: '打字延迟免等待占比',
+      badge: '回复节奏',
       value: pct(typingSkipped, typingApplied + typingSkipped),
-      sub: `补零 ${typingSkipped} · 额外等待 ${typingApplied}`,
+      sub: `无需额外等 ${typingSkipped} · 模拟打字等待 ${typingApplied}`,
     },
   ]
 })
 
 const stats = computed(() => [
-  { label: '规则清理命中', value: String(statsData.value.rules_hit ?? 0), icon: 'lucide:broom', tone: 'blue' },
+  { label: '规则清理命中', value: String(statsData.value.rules_hit ?? 0), icon: 'lucide:broom', tone: 'blue', sub: '本地去痕规则实际修改的回复数' },
   { label: '主动消息已发送', value: String(statsData.value.proactive_sent ?? 0), icon: 'lucide:send', tone: 'pink' },
-  { label: '风格提炼', value: String(statsData.value.style_built ?? 0), icon: 'lucide:sparkles', tone: 'amber' },
-  { label: '主动让位', value: String(statsData.value.proactive_interject_dropped ?? 0), icon: 'lucide:hand', tone: 'orange', sub: '生成期间用户发言，本次不发送' },
-  { label: '质检命中消息', value: String(statsData.value.qc_hits ?? 0), icon: 'lucide:scan-search', tone: 'violet', sub: '命中至少一条规则的消息数（仅记录）' },
-  { label: '质检检查消息', value: String(statsData.value.qc_checked ?? 0), icon: 'lucide:clipboard-check', tone: 'teal', sub: '执行过质检的消息数' },
-  { label: '分段发送（历史）', value: String(statsData.value.split_sent ?? 0), icon: 'lucide:split', tone: 'cyan', sub: 'v4.2.0 起停用，仅历史累计' },
-  { label: '打字延迟生效', value: String(statsData.value.typing_delay_applied ?? 0), icon: 'lucide:keyboard', tone: 'green' },
-  { label: '打字延迟补零', value: String(statsData.value.typing_delay_skipped ?? 0), icon: 'lucide:clock', tone: 'cyan', sub: '目标延迟已被自然生成耗时覆盖' },
-  { label: '防抖合并', value: String(statsData.value.debounce_merged ?? 0), icon: 'lucide:layers', tone: 'indigo' },
-  { label: '质检命中规则', value: String(statsData.value.qc_rule_hits ?? 0), icon: 'lucide:scan-search', tone: 'violet', sub: '命中规则条数（一条消息可中多条）' },
-  { label: '主动质检拦截', value: String(statsData.value.proactive_greeting_rejected ?? 0), icon: 'lucide:hand', tone: 'amber', sub: '被自身问候质检拦下（非发送失败）' },
-  { label: '主动模型错误', value: String(statsData.value.proactive_model_error ?? 0), icon: 'lucide:power', tone: 'orange', sub: '模型返回 role=err 错误响应并已丢弃' },
-  { label: '主动失败', value: String(statsData.value.proactive_failed ?? 0), icon: 'lucide:power', tone: 'orange', sub: '生成/发送被放弃的次数' },
-  { label: '主动超时', value: String(statsData.value.proactive_timeout ?? 0), icon: 'lucide:clock', tone: 'teal', sub: '生成超时放弃的次数' },
+  { label: '风格提炼次数', value: String(statsData.value.style_built ?? 0), icon: 'lucide:sparkles', tone: 'amber' },
+  { label: '主动自动取消', value: String(statsData.value.proactive_interject_dropped ?? 0), icon: 'lucide:hand', tone: 'orange', sub: '准备发主动消息前用户先开口了' },
+  { label: '质检命中消息', value: String(statsData.value.qc_hits ?? 0), icon: 'lucide:scan-search', tone: 'violet', sub: '触发至少一条质检规则的消息数（仅记录不改写）' },
+  { label: '质检检查消息', value: String(statsData.value.qc_checked ?? 0), icon: 'lucide:clipboard-check', tone: 'teal', sub: '执行过质检扫描的消息总数' },
+  { label: '分段发送（历史）', value: String(statsData.value.split_sent ?? 0), icon: 'lucide:split', tone: 'cyan', sub: '旧版本已停用功能，仅保留历史累计' },
+  { label: '模拟打字等待', value: String(statsData.value.typing_delay_applied ?? 0), icon: 'lucide:keyboard', tone: 'green', sub: '额外停顿以模拟打字耗时的次数' },
+  { label: '打字延迟免等待', value: String(statsData.value.typing_delay_skipped ?? 0), icon: 'lucide:clock', tone: 'cyan', sub: '模型思考时间已够长，直接发出不拖慢' },
+  { label: '连发消息合并', value: String(statsData.value.debounce_merged ?? 0), icon: 'lucide:layers', tone: 'indigo', sub: '防抖把用户连续碎消息合为一轮的次数' },
+  { label: '质检命中规则', value: String(statsData.value.qc_rule_hits ?? 0), icon: 'lucide:scan-search', tone: 'violet', sub: '累计命中规则条数（一条消息可中多条）' },
+  { label: '主动草稿被拦截', value: String(statsData.value.proactive_greeting_rejected ?? 0), icon: 'lucide:hand', tone: 'amber', sub: '问候草稿未通过自检被拦下（非接口失败）' },
+  { label: '主动模型报错', value: String(statsData.value.proactive_model_error ?? 0), icon: 'lucide:power', tone: 'orange', sub: '模型返回报错信息，已自动拦截未发出' },
+  { label: '主动发送失败', value: String(statsData.value.proactive_failed ?? 0), icon: 'lucide:power', tone: 'orange', sub: '生成或发送异常放弃的次数' },
+  { label: '主动生成超时', value: String(statsData.value.proactive_timeout ?? 0), icon: 'lucide:clock', tone: 'teal', sub: '等待模型超时放弃的次数' },
 ])
 
 async function load() {

@@ -15,7 +15,7 @@
             class="hero-artwork"
             aria-hidden="true"
             :style="{
-              backgroundImage: `url(${heroArtwork})`,
+              backgroundImage: `url(${JSON.stringify(heroArtwork)})`,
               backgroundPosition: `right ${heroArtworkPosY}%`,
             }"
           ></div>
@@ -140,7 +140,7 @@
       <section class="hz-section persona-switch hz-reveal" style="animation-delay: 160ms">
         <n-card title="表达基调预设">
           <p class="dim persona-hint">
-            一个旋钮统一决定时间 / 情绪 / 主动三域；点击立即写入配置，不会改写你保存的细分开关。
+            一个总档位同时决定时间、情绪和主动聊天风格；点击立即生效，不会覆盖你保存好的细分设置。
           </p>
           <div class="persona-actions">
             <n-button
@@ -236,7 +236,7 @@
                 </div>
               </div>
               <p class="dim trend-hint pipe-foot-hint">
-                SYS 落在 system_prompt（瓷蓝，利于前缀缓存），TAIL 落在临时尾部（香槟金）；条长按各自单项预算占比渲染。
+                SYS = 常驻提示词（稳定可复用缓存），TAIL = 本轮动态补充；条长按各自单项预算占比渲染。
               </p>
             </template>
             <p v-else class="viz-hint">暂无本轮注入明细，产生一轮对话后将在此展示各分段占比。</p>
@@ -281,7 +281,7 @@
                 <span class="dim">近段活跃度（0-100）</span>
               </div>
               <p class="viz-hint">
-                节奏取自最近活跃会话的「距上次交流」时长：热聊/常态/冷场会改变主动消息与语气策略。
+                根据最近活跃会话「距上次聊天」间隔判断：热聊时回复更轻快，冷场时语气和节奏适当放缓。
               </p>
             </n-card>
           </n-grid-item>
@@ -293,8 +293,8 @@
                   <span class="viz-score">{{ emotionScore }}</span>
                 </div>
                 <p class="viz-hint">
-                  会话 {{ shortUmo(latestEmotion.umo) }} · {{ fmtTime(latestEmotion.ts) }} 记录 ·
-                  单轴情绪温度随时间单调回归平静；热聊/安抚升温，主动未回降温。
+                  会话 {{ shortUmo(latestEmotion.umo) }} · {{ fmtTime(latestEmotion.ts) }} 更新 ·
+                  情绪会随时间自然平复；聊得热络或被安抚会回暖，主动发消息久未回复会慢慢低落。
                 </p>
               </template>
               <p v-else class="viz-hint">当前所有会话情绪平静。</p>
@@ -327,7 +327,7 @@
                 </div>
               </template>
               <p v-else class="viz-hint">
-                暂无记录：在「配置 → 润色去痕」开启 debug 后，最近 10 次规则命中会显示在这里。
+                暂无记录：在「配置 → 润色去痕」开启调试日志后，最近 10 次本地规则清理明细会显示在这里。
               </p>
             </n-card>
           </n-grid-item>
@@ -491,8 +491,8 @@ const onboardingSteps = computed(() => {
         ? '语料数据读取失败，刷新后可重试'
         : corpusTotal.value > 0
           ? corpusUser.value > 0
-            ? `已有 ${corpusTotal.value} 对语料（自己导入 ${corpusUser.value} 对）`
-            : `内置 ${corpusTotal.value} 对可用；导入自己的聊天记录会更像你`
+            ? `已有 ${corpusTotal.value} 条语料（自己导入 ${corpusUser.value} 条）`
+            : `内置 ${corpusTotal.value} 条可用；导入自己的聊天记录会更像你`
           : '还没有可用语料',
       to: '/styles',
       cta: '去导入',

@@ -395,7 +395,7 @@ def validate_injectors(
         for dep in spec.depends_on:
             if dep not in position:
                 problems.append(f"depends_on_unknown:{name}:{dep}")
-            elif position[dep] > position[name]:
+            elif position[dep] >= position[name]:
                 problems.append(f"depends_on_forward:{name}:{dep}")
     return problems
 

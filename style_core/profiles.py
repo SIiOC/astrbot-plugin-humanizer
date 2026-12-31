@@ -153,6 +153,24 @@ def add_correction(profile: dict, scene: str, wrong: str, correct: str):
     return new_profile, None
 
 
+def remove_correction(profile: dict, index: int):
+    """按 0 起始下标删除一条纠错记录。返回 (新档案, None) 或 (原档案, 错误信息)。
+
+    纯函数：成功时返回新副本，不修改入参。
+    """
+    if not isinstance(profile, dict):
+        return profile, "档案无效"
+    if isinstance(index, bool) or not isinstance(index, int):
+        return profile, "纠错下标必须是整数"
+    cur = list(profile.get("corrections") or [])
+    if not (0 <= index < len(cur)):
+        return profile, f"纠错下标越界（当前共 {len(cur)} 条）"
+    del cur[index]
+    new_profile = dict(profile)
+    new_profile["corrections"] = cur
+    return new_profile, None
+
+
 def load_profile_file(path: str) -> dict | None:
     """读取单个档案文件。文件缺失/非法 JSON/校验失败时返回 None。"""
     try:

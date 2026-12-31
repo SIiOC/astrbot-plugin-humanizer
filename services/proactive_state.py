@@ -396,6 +396,15 @@ class ProactiveState:
             self.followups.pop(umo, None)
             self.cold_war_sent_stage.pop(umo, None)
             self.recent_sent.pop(umo, None)
+            self.umo_self_ids.pop(umo, None)
+        # 限制未跟踪会话（如群聊/白名单外）的 self_id 缓存，防止磁盘与内存无限增长
+        if len(self.umo_self_ids) > 300:
+            active_umos = set(self.triggers) | set(self.last_user_ts)
+            for u in list(self.umo_self_ids):
+                if len(self.umo_self_ids) <= 300:
+                    break
+                if u not in active_umos:
+                    self.umo_self_ids.pop(u, None)
         return stale
 
     def drop_session(self, umo: str) -> None:
@@ -406,6 +415,7 @@ class ProactiveState:
         self.followups.pop(umo, None)
         self.cold_war_sent_stage.pop(umo, None)
         self.recent_sent.pop(umo, None)
+        self.umo_self_ids.pop(umo, None)
 
     def recent_sent_for(self, umo: str, limit: int = 4) -> list[dict]:
         """返回某会话最近已发主动消息的只读副本。"""
@@ -570,11 +580,19 @@ class ProactiveState:
             changed = umo in self.followups
             self.followups.pop(umo, None)
             return changed
+        fu_max = self._cfg_int("proactive_followup_max_unanswered", 2)
+        global_max = self._cfg_int("proactive_max_unanswered", 6)
+        unanswered_now = int(self.unanswered.get(umo, 0) or 0)
+        if global_max > 0 and unanswered_now >= global_max:
+            changed = umo in self.followups
+            self.followups.pop(umo, None)
+            return changed
+        eff_max = min(fu_max, global_max) if global_max > 0 else fu_max
         decision = self._followup_decision(
             just_sent_stage,
             enabled=True,
-            unanswered_after=int(self.unanswered.get(umo, 0) or 0),
-            max_unanswered=self._cfg_int("proactive_followup_max_unanswered", 2),
+            unanswered_after=unanswered_now,
+            max_unanswered=eff_max,
             prob=self._cfg_float("proactive_followup_prob", 0.6),
             delay_min_minutes=self._cfg_int("proactive_followup_delay_min_minutes", 12),
             delay_max_minutes=self._cfg_int("proactive_followup_delay_max_minutes", 20),

@@ -54,8 +54,10 @@ _COURTESY_PATTERNS = [
         r"(?=(?:我来|让我|我将|我可以|我帮|我这就|以下|下面是|为您|为你|给你))",
         re.M,
     ),
+    re.compile(
+        r"^(?:(?:尊敬的|亲爱的)(?:用户|朋友|您好|你好)[！!，,。]?\s*|(?:用户|朋友|您好|你好)[！!，,。]\s*)"
+    ),
     re.compile(r"^很高兴(为您|为你)(服务|解答|提供帮助)[！!，,。]?\s*", re.M),
-    re.compile(r"^(尊敬的|亲爱的)?(用户|朋友|您好|你好)[！!，,。]?\s*"),
     # 结尾客套
     # 前缀只匹配问号：若匹配句号/空白/换行，会把前一句的句号和换行一并删掉。
     # （例如「方案可行。\n希望这对您有帮助！」会把「。」一起吞掉。）
@@ -309,10 +311,11 @@ ZH_STAGES = [
 
 def clean_zh(text: str, remove_emoji_flag: bool = True) -> str:
     """按顺序执行全部中文规则。"""
+    orig = text
     if remove_emoji_flag:
         text = remove_emoji(text)
     for _, fn in ZH_STAGES:
         text = fn(text)
     cleaned = text.strip()
     # 防御：整段被规则删空时返回原文，避免把 AI 回复清空
-    return cleaned if cleaned else text
+    return cleaned if cleaned else orig

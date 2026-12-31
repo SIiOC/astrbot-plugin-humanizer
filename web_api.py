@@ -496,10 +496,28 @@ class HumanizerWebAPI:
         if not isinstance(payload, dict):
             return json_response({"ok": False, "error": "请求体必须是 JSON 对象"}, status_code=400)
         name = str(payload.get("name") or "").strip()
-        body = str(payload.get("body") or "").strip()
+        action = str(payload.get("action") or "add").strip().lower()
         name_error = _style_name_error(name)
         if name_error:
             return json_response({"ok": False, "error": name_error}, status_code=400)
+        if action == "delete":
+            raw_idx = payload.get("index")
+            if isinstance(raw_idx, bool) or not isinstance(raw_idx, int):
+                return json_response({"ok": False, "error": "缺少有效的纠错下标"}, status_code=400)
+            try:
+                from style_core.profiles import find_profile, remove_correction, save_profile_file
+
+                profile = find_profile(self.plugin.web_styles_dir(), name)
+                if profile is None:
+                    return json_response({"ok": False, "error": f"风格 {name!r} 不存在"}, status_code=404)
+                new_profile, err = remove_correction(profile, raw_idx)
+                if err:
+                    return json_response({"ok": False, "error": err}, status_code=400)
+                save_profile_file(self.plugin.web_styles_dir(), new_profile)
+            except Exception as e:  # noqa: BLE001
+                return _server_error("删除纠错失败", e)
+            return json_response({"ok": True, "corrections": new_profile.get("corrections") or []})
+        body = str(payload.get("body") or "").strip()
         if not body:
             return json_response({"ok": False, "error": "缺少纠错内容"}, status_code=400)
         try:
@@ -530,7 +548,7 @@ class HumanizerWebAPI:
             save_profile_file(self.plugin.web_styles_dir(), new_profile)
         except Exception as e:  # noqa: BLE001
             return _server_error("纠错失败", e)
-        return json_response({"ok": True})
+        return json_response({"ok": True, "corrections": new_profile.get("corrections") or []})
 
     async def generate_style(self) -> Any:
         """统一「生成风格档案」入口（v2.9）：数据来源二选一。
@@ -669,6 +687,10 @@ class HumanizerWebAPI:
             if not pairs:
                 return json_response({"ok": False, "error": "未能从文本解析出任何语料"}, status_code=400)
             inserted = append_pairs_to_pool(self.plugin.web_user_corpus_path(), pairs)
+            if inserted > 0:
+                inv = getattr(self.plugin, "_invalidate_kb_index", None)
+                if callable(inv):
+                    inv()
         except Exception as e:  # noqa: BLE001
             return _server_error("导入失败", e)  # v4.3.1(S7)
         return json_response({"ok": True, "inserted": inserted})
@@ -734,6 +756,10 @@ class HumanizerWebAPI:
             if not pairs:
                 return json_response({"ok": False, "error": "未能从文件解析出任何语料"}, status_code=400)
             inserted = append_pairs_to_pool(self.plugin.web_user_corpus_path(), pairs)
+            if inserted > 0:
+                inv = getattr(self.plugin, "_invalidate_kb_index", None)
+                if callable(inv):
+                    inv()
         except Exception as e:  # noqa: BLE001
             return _server_error("导入失败", e)  # v4.3.1(S7)
         return json_response({"ok": True, "inserted": inserted, "filename": filename})
@@ -765,16 +791,36 @@ class HumanizerWebAPI:
         unanswered = view.get("unanswered", {}) or {}
         last_user_ts = view.get("last_user_ts", {}) or {}
         recent_sent_map = view.get("recent_sent", {}) or {}
-        # v4.1.9：勿扰/活跃窗口判定只算一次，状态与暂停原因共用同一口径
-        now_dt = _dt.datetime.now()
+        # v4.1.9：勿扰/活跃窗口判定只算一次，状态与暂停原因共用同一口径（统一东八区 now_cn）
+        cn_tz = None
+        now_dt = None
+        timeline_slots: list[str] = []
         try:
             from humanizer_core.proactive import in_active_window, in_quiet
+            from humanizer_core.time_flow import now_cn
 
+            now_dt = now_cn()
+            cn_tz = now_dt.tzinfo
             quiet_now = in_quiet(now_dt, quiet)
             active_now = in_active_window(now_dt, active)
+            day_start = now_dt.replace(hour=0, minute=0, second=0, microsecond=0)
+            for idx in range(48):
+                slot_dt = day_start + _dt.timedelta(minutes=idx * 30 + 15)
+                if in_quiet(slot_dt, quiet):
+                    timeline_slots.append("quiet")
+                elif not in_active_window(slot_dt, active):
+                    timeline_slots.append("inactive")
+                else:
+                    timeline_slots.append("open")
         except Exception:  # noqa: BLE001
             quiet_now = False
             active_now = True
+
+        def _fmt_cn(ts_val: float) -> str:
+            if ts_val <= 0:
+                return "-"
+            return _dt.datetime.fromtimestamp(ts_val, tz=cn_tz).strftime("%m-%d %H:%M")
+
         rows = []
         try:
             for umo, ts in sorted(triggers.items()):
@@ -807,11 +853,7 @@ class HumanizerWebAPI:
                     recent_rows.append(
                         {
                             "ts": it_ts,
-                            "time": (
-                                _dt.datetime.fromtimestamp(it_ts).strftime("%m-%d %H:%M")
-                                if it_ts > 0
-                                else "-"
-                            ),
+                            "time": _fmt_cn(it_ts),
                             "text": str(it.get("text") or ""),
                         }
                     )
@@ -820,10 +862,7 @@ class HumanizerWebAPI:
                         "umo": umo,
                         "status": status,
                         "paused_reason": paused_reason,
-                        "next_trigger": (
-                            _dt.datetime.fromtimestamp(next_trigger).strftime("%m-%d %H:%M")
-                            if next_trigger else "-"
-                        ),
+                        "next_trigger": _fmt_cn(float(next_trigger)) if next_trigger else "-",
                         "unanswered": unanswered_n,
                         "silence_hours": silence_hours,
                         "last_sent": recent_rows[-1]["text"] if recent_rows else "",
@@ -832,6 +871,10 @@ class HumanizerWebAPI:
                 )
         except Exception as e:  # noqa: BLE001
             return _server_error("状态读取失败", e)  # v4.3.1(S7)
+        server_now_hm = now_dt.strftime("%H:%M") if now_dt is not None else ""
+        server_now_minutes = (
+            now_dt.hour * 60 + now_dt.minute if now_dt is not None else 0
+        )
         return json_response(
             {
                 "ok": True,
@@ -848,6 +891,11 @@ class HumanizerWebAPI:
                 "silence_scale_enable": view.get("silence_scale_enable", True),
                 "silence_scale_step": view.get("silence_scale_step", 0.3),
                 "silence_scale_cap_minutes": view.get("silence_scale_cap_minutes", 240),
+                "quiet_now": quiet_now,
+                "active_now": active_now,
+                "server_now_hm": server_now_hm,
+                "server_now_minutes": server_now_minutes,
+                "timeline_slots": timeline_slots,
                 "sessions": rows,
             }
         )
@@ -951,14 +999,17 @@ class HumanizerWebAPI:
         """真人感规则列表（v3.5.2）+ 运行期 QC 规则级命中聚合。"""
         from astrbot.api.web import json_response
 
-        qc_fn = getattr(self.plugin, "web_qc_summary", None)
-        qc = qc_fn() if callable(qc_fn) else {"by_rule": [], "recent": []}
-        return json_response(
-            {"ok": True, "rules": self.plugin.web_rules_list(), "qc": qc}
-        )
+        try:
+            qc_fn = getattr(self.plugin, "web_qc_summary", None)
+            qc = qc_fn() if callable(qc_fn) else {"by_rule": [], "recent": []}
+            return json_response(
+                {"ok": True, "rules": self.plugin.web_rules_list(), "qc": qc}
+            )
+        except Exception as e:  # noqa: BLE001
+            return _server_error("规则读取失败", e)
 
     async def post_rules(self) -> Any:
-        """规则增删改（v3.5.2）：action=add/delete/enable/disable。"""
+        """规则增删改与试跑（v3.5.2）：action=add/edit/delete/enable/disable/preview。"""
         from astrbot.api.web import json_response, request
 
         try:
@@ -969,11 +1020,29 @@ class HumanizerWebAPI:
         # 抛未捕获 AttributeError→500；补守卫返回 400（对齐 post_rules）。
         if not isinstance(payload, dict):
             return json_response({"ok": False, "error": "请求体必须是 JSON 对象"}, status_code=400)
-        ok, err = self.plugin.web_rules_apply(str(payload.get("action", "")), payload)
-        result = {"ok": ok, "rules": self.plugin.web_rules_list()}
-        if err:
-            result["error"] = err
-        return json_response(result, status_code=200 if ok else 400)
+        action = str(payload.get("action", "")).strip().lower()
+        if action == "preview":
+            text = str(payload.get("text") or "")
+            if not text.strip():
+                return json_response({"ok": False, "error": "请输入要检测的回复文本"}, status_code=400)
+            if len(text) > 4000:
+                return json_response({"ok": False, "error": "试跑文本过长（上限 4000 字）"}, status_code=400)
+            try:
+                preview_fn = getattr(self.plugin, "web_rules_preview", None)
+                if not callable(preview_fn):
+                    return json_response({"ok": False, "error": "当前版本不支持本地试跑"}, status_code=501)
+                data = preview_fn(text)
+                return json_response({"ok": True, **data})
+            except Exception as e:  # noqa: BLE001
+                return _server_error("试跑检测失败", e)
+        try:
+            ok, err = self.plugin.web_rules_apply(action, payload)
+            result = {"ok": ok, "rules": self.plugin.web_rules_list()}
+            if err:
+                result["error"] = err
+            return json_response(result, status_code=200 if ok else 400)
+        except Exception as e:  # noqa: BLE001
+            return _server_error("规则保存失败", e)
 
     async def get_stats(self) -> Any:
         """统计计数器（v2.9.4 注意：必须保持在类体内——曾因编辑错位被吞进
@@ -983,7 +1052,10 @@ class HumanizerWebAPI:
         """
         from astrbot.api.web import json_response
 
-        return json_response({"ok": True, "stats": self.plugin.web_stats()})
+        try:
+            return json_response({"ok": True, "stats": self.plugin.web_stats()})
+        except Exception as e:  # noqa: BLE001
+            return _server_error("统计读取失败", e)
 
     async def reset_stats(self) -> Any:
         """清零持久化统计计数（v4.7.0，控制台「重置计数」）。"""
@@ -999,7 +1071,10 @@ class HumanizerWebAPI:
         """总览仪表盘聚合数据（经 main.web_dashboard 公开只读出口）。"""
         from astrbot.api.web import json_response
 
-        return json_response({"ok": True, **self.plugin.web_dashboard()})
+        try:
+            return json_response({"ok": True, **self.plugin.web_dashboard()})
+        except Exception as e:  # noqa: BLE001
+            return _server_error("仪表盘读取失败", e)
 
 
 def _log_warn(msg: str) -> None:
@@ -1254,6 +1329,14 @@ def _parse_conversation_history(history_raw) -> list[dict[str, Any]]:
         if thinking_parts:
             item["thinking"] = "\n".join(p for p in thinking_parts if p).strip()
         if role == "user" and text.startswith(_PROACTIVE_HISTORY_MARKER):
+            item["proactive"] = True
+        elif (
+            role == "assistant"
+            and messages
+            and messages[-1].get("role") == "user"
+            and messages[-1].get("proactive")
+        ):
+            # 紧跟在合成「[主动消息]」触发条后的 assistant 回复才是真正发出的主动消息
             item["proactive"] = True
         messages.append(item)
     return messages

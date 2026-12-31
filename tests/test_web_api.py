@@ -83,11 +83,15 @@ class TestParseConversationHistory(unittest.TestCase):
             [
                 {"role": "user", "content": "[主动消息] 请自然地延续对话。"},
                 {"role": "assistant", "content": "在忙什么呀？"},
+                {"role": "user", "content": "刚吃完饭"},
+                {"role": "assistant", "content": "吃了什么呀"},
             ]
         )
         msgs = _parse_conversation_history(history)
         self.assertTrue(msgs[0].get("proactive"))
-        self.assertNotIn("proactive", msgs[1])
+        self.assertTrue(msgs[1].get("proactive"))
+        self.assertNotIn("proactive", msgs[2])
+        self.assertNotIn("proactive", msgs[3])
 
     def test_plain_prefix_not_marked_proactive(self):
         """v4.1.9：用户自发同前缀文本不得被误标为插件主动消息。"""

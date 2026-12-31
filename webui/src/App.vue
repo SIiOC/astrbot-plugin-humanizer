@@ -29,7 +29,7 @@
           class="sk-wallpaper"
           aria-hidden="true"
           :style="{
-            backgroundImage: `url(${customVisual.src})`,
+            backgroundImage: `url(${JSON.stringify(customVisual.src)})`,
             opacity: String(Math.min(0.45, customVisual.opacity * 0.5)),
           }"
         ></div>

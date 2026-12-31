@@ -335,12 +335,16 @@ _COLD_WAR_PROACTIVE_TEXT = {
 
 
 def parse_thresholds_days(raw, default=None) -> tuple[float, ...]:
-    """解析「逗号分隔天数」配置为升序有限正数元组；不足 2 档回落默认。"""
+    """解析「逗号分隔天数」或数值序列配置为升序有限正数元组；不足 2 档回落默认。"""
     if default is None:
         default = DEFAULT_COLD_WAR_THRESHOLDS_DAYS
     try:
-        parts = str(raw if raw is not None and str(raw).strip() else "").replace("，", ",")
-        vals = sorted({float(p.strip()) for p in parts.split(",") if p.strip()})
+        if isinstance(raw, (list, tuple, set)):
+            items = [x for x in raw if x is not None and not isinstance(x, bool)]
+            vals = sorted({float(x) for x in items})
+        else:
+            parts = str(raw if raw is not None and str(raw).strip() else "").replace("，", ",")
+            vals = sorted({float(p.strip()) for p in parts.split(",") if p.strip()})
         vals = tuple(v for v in vals if math.isfinite(v) and v > 0)
         return vals if len(vals) >= 2 else tuple(default)
     except (TypeError, ValueError):

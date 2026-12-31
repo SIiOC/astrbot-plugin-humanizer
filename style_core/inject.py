@@ -67,12 +67,17 @@ _WORD_CHAR_RE = re.compile(r"[0-9A-Za-z\u4e00-\u9fff]")
 
 
 def _strip_leading_ellipsis(text: str) -> tuple[str, bool]:
-    """剥掉开头的省略号序列；返回 (剩余文本, 是否真的剥过)。"""
+    """剥掉开头的省略号序列（含混合形式如 ``...……``）；返回 (剩余文本, 是否真的剥过)。"""
     hit = False
-    for token in _ELLIPSIS_TOKENS:
-        while text.startswith(token):
-            text = text[len(token):]
-            hit = True
+    while True:
+        step = False
+        for token in _ELLIPSIS_TOKENS:
+            while text.startswith(token):
+                text = text[len(token):]
+                hit = True
+                step = True
+        if not step:
+            break
     return text, hit
 
 
@@ -179,25 +184,30 @@ def build_style_section(
         # 口癖须原文照抄（可能是半句台词），故不做省略号下移。
         lines.append("- 口癖：偶尔自然地使用" + "、".join(f"「{_flatten_newlines(c)}」" for c in catchphrases))
 
-    patterns = profile.get("sentence_patterns", [])
+    patterns = [_clean_field(p) for p in profile.get("sentence_patterns", [])]
+    patterns = [p for p in patterns if p]
     if patterns:
-        lines.append("- 句式：" + _fmt_list([_clean_field(p) for p in patterns], "").replace("\n", "；"))
+        lines.append("- 句式：" + _fmt_list(patterns, "").replace("\n", "；"))
 
-    emotions = profile.get("emotion_expressions", [])
+    emotions = [_clean_field(e) for e in profile.get("emotion_expressions", [])]
+    emotions = [e for e in emotions if e]
     if emotions:
-        lines.append("- 情绪表达：" + "；".join(_clean_field(e) for e in emotions))
+        lines.append("- 情绪表达：" + "；".join(emotions))
 
-    avoid = profile.get("avoid", [])
+    avoid = [_clean_field(a) for a in profile.get("avoid", [])]
+    avoid = [a for a in avoid if a]
     if avoid:
-        lines.append("- 避免：" + "、".join(_clean_field(a) for a in avoid))
+        lines.append("- 避免：" + "、".join(avoid))
 
-    decision_rules = profile.get("decision_rules", [])
+    decision_rules = [_clean_field(r) for r in profile.get("decision_rules", [])]
+    decision_rules = [r for r in decision_rules if r]
     if decision_rules:
-        lines.append("- 决策规则：" + "；".join(_clean_field(r) for r in decision_rules))
+        lines.append("- 决策规则：" + "；".join(decision_rules))
 
-    interaction_scripts = profile.get("interaction_scripts", [])
+    interaction_scripts = [_clean_field(s) for s in profile.get("interaction_scripts", [])]
+    interaction_scripts = [s for s in interaction_scripts if s]
     if interaction_scripts:
-        lines.append("- 人际脚本：" + "；".join(_clean_field(s) for s in interaction_scripts))
+        lines.append("- 人际脚本：" + "；".join(interaction_scripts))
 
     corrections = profile.get("corrections", [])
     if corrections:

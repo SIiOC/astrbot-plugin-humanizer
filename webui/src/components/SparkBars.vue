@@ -99,10 +99,13 @@
   <p v-else class="spark-empty">暂无数据，产生一次回复后出现</p>
 </template>
 
+<script lang="ts">
+let _uidSeed = 0
+</script>
+
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 
-let _uidSeed = 0
 const uid = ++_uidSeed
 
 const props = defineProps<{

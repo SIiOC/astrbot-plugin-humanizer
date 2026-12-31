@@ -68,14 +68,21 @@ def dedupe_rows(rows: list[dict]) -> list[dict]:
 
 
 def diversify_rows(
-    rows: list[dict], k: int, *, alpha: float = 0.7
+    rows: list[dict],
+    k: int,
+    *,
+    alpha: float = 0.7,
+    recent_contents=(),
+    cooldown_penalty: float = 0.65,
 ) -> list[dict]:
-    """在候选池里选出 k 条既相关又互不雷同的示例（MMR 简化版）。
+    """在候选池里选出 k 条既相关又互不雷同的示例（MMR + 跨轮冷却防复读）。
 
     - 相关度用**排名**代理（检索结果本身已按分数排序，我们的行不带分数）：
       ``rel(i) = 1 / (1 + i)``，第一名 1.0；
-    - 惩罚项取「与已选示例的最大相似度」：``(1 - alpha) * max_sim``；
-    - alpha=1 等价于纯取前 k（保留旧行为），alpha=0 等价于只看多样性。
+    - 轮内多样性惩罚：``(1 - alpha) * max_sim(已选)``；
+    - 跨轮冷却惩罚（``recent_contents`` 非空时）：近期刚注入过的精确重复直接扣
+      ``cooldown_penalty``，高度雷同（相似度 ≥ 0.65）按比例扣分；软降权而非硬删除，
+      保证候选不足时仍优雅回退，绝不返回空结果。
 
     纯函数、无随机；候选不足 k 时返回全部，顺序即选择顺序。
     """
@@ -89,24 +96,41 @@ def diversify_rows(
     except (TypeError, ValueError):
         a = 0.7
     a = min(1.0, max(0.0, a))
+    try:
+        pen = max(0.0, float(cooldown_penalty))
+    except (TypeError, ValueError):
+        pen = 0.65
+    recent_list = [
+        str(x).strip() for x in (recent_contents or ()) if str(x or "").strip()
+    ]
+    recent_set = set(recent_list)
     remaining = list(range(len(pool)))
     chosen: list[int] = []
     while remaining and len(chosen) < k:
         best_idx = None
         best_score = None
         for idx in remaining:
+            content = str(pool[idx].get("content", ""))
             rel = 1.0 / (1.0 + idx)
             if chosen:
                 sim = max(
                     content_similarity(
-                        str(pool[idx].get("content", "")),
+                        content,
                         str(pool[j].get("content", "")),
                     )
                     for j in chosen
                 )
             else:
                 sim = 0.0
-            score = a * rel - (1.0 - a) * sim
+            cool = 0.0
+            if recent_list and pen > 0:
+                if content in recent_set:
+                    cool = pen
+                else:
+                    rsim = max(content_similarity(content, r) for r in recent_list)
+                    if rsim >= 0.65:
+                        cool = pen * rsim
+            score = a * rel - (1.0 - a) * sim - cool
             if best_score is None or score > best_score:
                 best_score, best_idx = score, idx
         remaining.remove(best_idx)
@@ -194,6 +218,9 @@ async def retrieve_section(
     timeout: float,
     diversify: bool = False,
     alpha: float = 0.7,
+    recent_contents=(),
+    cooldown_penalty: float = 0.65,
+    selected_out: list[str] | None = None,
 ) -> str:
     """单次底层检索 + 渲染（v4.0 Phase 4 自 main._kb_retrieve_section 下沉）。
 
@@ -205,13 +232,12 @@ async def retrieve_section(
     - 渲染委托 inject.build_example_section（延迟导入避免模块级依赖环）。
     - wait_for 超时/调用异常**不吞**，由调用方兜底（回退纯风格注入）。
 
-    v4.3.9（R8-D）新增两个可选参数（默认值与旧行为完全一致，不改变既有
-    调用方语义）：
+    可选参数（默认值与旧行为完全一致，不改变既有调用方语义）：
     - ``diversify=True``：底层多取 ``k × FETCH_MULTIPLIER``（夹在 candidates
-      以内）→ 精确去重 → ``diversify_rows`` 按 MMR 选回 k 条。默认 False，
-      因为真正的多样性重排需要放大 ``top_m_final``，这属于检索预算决策，
-      由调用方显式开启。
-    - ``alpha``：diversify 的相关度权重，见 ``diversify_rows``。
+      以内）→ 精确去重 → ``diversify_rows`` 按 MMR + 跨轮冷却选回 k 条。
+    - ``recent_contents``：当前会话近期已注入过的例句文本，命中或高度雷同时
+      软降权避免连续多轮复读。
+    - ``selected_out``：若传入列表，把最终选中的例句原文追加进去供调用方记冷却。
     """
     import asyncio
 
@@ -228,8 +254,40 @@ async def retrieve_section(
     if not rows:
         return ""
     if diversify:
-        rows = diversify_rows(rows, top_k, alpha=alpha)
+        rows = diversify_rows(
+            rows,
+            top_k,
+            alpha=alpha,
+            recent_contents=recent_contents,
+            cooldown_penalty=cooldown_penalty,
+        )
+    else:
+        rows = rows[: max(1, int(top_k))]
+    if selected_out is not None:
+        selected_out.extend(
+            str(r.get("content", "")).strip()
+            for r in rows
+            if isinstance(r, dict) and str(r.get("content", "")).strip()
+        )
     return inject.build_example_section(rows, top_k)
+
+
+def extract_section_examples(section: str) -> list[str]:
+    """从 build_example_section 渲染结果中提取实际注入的例句文本。
+
+    用于检索缓存命中（未执行底层 retrieve_section）时，仍能把本轮实际注入的
+    例句记入会话跨轮冷却表，防止同查询在缓存 TTL 内反复复读同一批示例。
+    """
+    if not section:
+        return []
+    out: list[str] = []
+    for raw_line in str(section).splitlines():
+        line = raw_line.strip()
+        if line.startswith("- "):
+            item = line[2:].strip()
+            if item:
+                out.append(item)
+    return out
 
 
 def flatten_results(raw) -> list[dict]:

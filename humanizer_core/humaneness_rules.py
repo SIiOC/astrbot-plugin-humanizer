@@ -128,7 +128,7 @@ BUILTIN_RULES: list[dict] = [
         "severity": "S1",
         "enabled": True,
         "content": "不用客服式收尾（「希望这有帮助」「有问题随时找我」）。",
-        "qc_pattern": "re:希望(这|以上|这些)?(对你|给你们)?(有所|有|所)?帮助|如果还有任何问题|有问题(随时|可以随时)(问|找|联系)我",
+        "qc_pattern": "re:希望(这|以上|这些)?(对你|对您|给你|给你们)?(有所|有|所)?帮助|如果还有任何问题|有问题(随时|可以随时)(问|找|联系)我",
     },
     {
         "id": "builtin-qc-flattery",
@@ -585,6 +585,82 @@ def delete_rule(rules: list[dict], key: str) -> tuple[list[dict], str]:
     return [x for x in rules if x["id"] != r["id"]], ""
 
 
+def update_rule(
+    rules: list[dict],
+    key: str,
+    *,
+    name: Optional[str] = None,
+    rtype: Optional[str] = None,
+    content: Optional[str] = None,
+    qc_pattern: Optional[str] = None,
+    severity: Optional[str] = None,
+) -> tuple[list[dict], str]:
+    """原地编辑一条用户自定义规则（内置规则禁止编辑）。返回 (新列表, 错误说明)。"""
+    r, err = find_rule(rules, key)
+    if err:
+        return rules, err
+    if r.get("builtin"):
+        return rules, "内置规则不可编辑，可停用后新建自定义规则"
+    new_name = str(r["name"] if name is None else name).strip()
+    new_type = str(r["type"] if rtype is None else rtype).strip().lower()
+    new_content = str(r["content"] if content is None else content).strip()
+    if not new_name:
+        return rules, "规则名不能为空"
+    if new_type not in RULE_TYPES:
+        return rules, "类型必须是 inject 或 qc"
+    if not new_content:
+        return rules, "规则内容不能为空"
+    if any(x["id"] != r["id"] and x["name"] == new_name for x in rules):
+        return rules, f"已存在同名规则 {new_name!r}"
+    sev_raw = str(r.get("severity") or DEFAULT_SEVERITY if not severity else severity).strip().upper()
+    new_sev = sev_raw if sev_raw in SEVERITIES else DEFAULT_SEVERITY
+    updated: dict = {
+        "id": r["id"],
+        "name": new_name,
+        "type": new_type,
+        "severity": new_sev,
+        "enabled": bool(r.get("enabled", True)),
+        "builtin": False,
+        "content": new_content,
+    }
+    if new_type == "qc":
+        pat = str(r.get("qc_pattern", "") if qc_pattern is None else qc_pattern).strip()
+        updated["qc_pattern"] = pat if pat else new_content
+    out = [updated if x["id"] == r["id"] else x for x in rules]
+    return out, ""
+
+
+def apply_rule_action(rules: list[dict], action: str, payload: dict) -> tuple[list[dict], str]:
+    """按 action 统一派发规则增/改/删/启停；返回 (新列表, 错误说明)。"""
+    act = (action or "").strip().lower()
+    if act == "add":
+        return add_rule(
+            rules,
+            str(payload.get("name", "")),
+            str(payload.get("type", "")),
+            str(payload.get("content", "")),
+            str(payload.get("qc_pattern", "")),
+            severity=str(payload.get("severity") or ""),
+        )
+    if act == "edit":
+        return update_rule(
+            rules,
+            str(payload.get("key", "")),
+            name=str(payload.get("name", "")) if "name" in payload else None,
+            rtype=str(payload.get("type", "")) if "type" in payload else None,
+            content=str(payload.get("content", "")) if "content" in payload else None,
+            qc_pattern=str(payload.get("qc_pattern", "")) if "qc_pattern" in payload else None,
+            severity=str(payload.get("severity") or "") if "severity" in payload else None,
+        )
+    if act == "delete":
+        return delete_rule(rules, str(payload.get("key", "")))
+    if act == "enable":
+        return toggle_rule(rules, str(payload.get("key", "")), True)
+    if act == "disable":
+        return toggle_rule(rules, str(payload.get("key", "")), False)
+    return rules, f"未知操作 {act!r}"
+
+
 def toggle_rule(rules: list[dict], key: str, enabled: bool) -> tuple[list[dict], str]:
     r, err = find_rule(rules, key)
     if err:
@@ -605,23 +681,73 @@ def _compiled_regex(pattern: str):
     return re.compile(pattern)
 
 
-def _qc_violation(text: str, rule: dict) -> bool:
-    """单条 qc 规则是否命中。pattern 以 re: 开头按正则，否则按关键词拆分。"""
+def qc_match_detail(text: str, rule: dict) -> str:
+    """返回单条 qc 规则命中的首个片段（未命中返回空串），供控制台试跑高亮。"""
     if not isinstance(text, str) or not text.strip():
-        return False
+        return ""
     pat = str(rule.get("qc_pattern") or rule.get("content") or "").strip()
     if not pat:
-        return False
+        return ""
     if pat.startswith(_REGEX_PREFIX):
         expr = pat[len(_REGEX_PREFIX):].strip()
         if not expr:
-            return False
+            return ""
         try:
-            return bool(_compiled_regex(expr).search(text))
+            m = _compiled_regex(expr).search(text)
+            return m.group(0) if m else ""
         except re.error:
-            return False
-    keywords = [w for w in pat.replace("，", ",").replace("|", ",").split(",") if w.strip()]
-    return any(w.strip() in text for w in keywords)
+            return ""
+    keywords = [w.strip() for w in pat.replace("，", ",").replace("|", ",").split(",") if w.strip()]
+    for w in keywords:
+        if w in text:
+            return w
+    return ""
+
+
+def preview_rules_dry_run(
+    text: str,
+    rules: Iterable[dict],
+    *,
+    remove_emoji: bool = True,
+    min_length: int = 8,
+    humanize_enabled: bool = True,
+    qc_enabled: bool = False,
+) -> dict:
+    """零 LLM 本地试跑：同步返回本地去痕结果与启用的 QC 规则命中（无任何副作用）。"""
+    from humanizer_core import humanize_text_detailed
+
+    raw = str(text or "")
+    skipped_short = len(raw.strip()) < max(1, int(min_length or 8))
+    cleaned = raw
+    clean_hits: list[str] = []
+    if not skipped_short:
+        cleaned, clean_hits = humanize_text_detailed(raw, remove_emoji=bool(remove_emoji))
+    violated = qc_violations(cleaned, rules)
+    qc_hits = [
+        {
+            "id": str(r.get("id") or ""),
+            "name": str(r.get("name") or ""),
+            "severity": str(r.get("severity") or "S2"),
+            "matched": qc_match_detail(cleaned, r),
+            "content": str(r.get("content") or ""),
+        }
+        for r in violated
+    ]
+    return {
+        "original": raw,
+        "cleaned": cleaned,
+        "clean_changed": cleaned != raw,
+        "clean_hits": list(clean_hits),
+        "skipped_short": skipped_short,
+        "humanize_enabled": bool(humanize_enabled),
+        "qc_enabled": bool(qc_enabled),
+        "qc_hits": qc_hits,
+    }
+
+
+def _qc_violation(text: str, rule: dict) -> bool:
+    """单条 qc 规则是否命中。pattern 以 re: 开头按正则，否则按关键词拆分。"""
+    return bool(qc_match_detail(text, rule))
 
 
 def qc_violations(text: str, rules: Iterable[dict]) -> list[dict]:
@@ -703,11 +829,14 @@ __all__ = [
     "SEVERITIES",
     "SEVERITY_RANK",
     "add_rule",
+    "apply_rule_action",
     "delete_rule",
     "find_rule",
     "load_rules",
     "migrate_builtins",
     "normalize_rule",
+    "preview_rules_dry_run",
+    "qc_match_detail",
     "qc_violations",
     "render_final_check",
     "render_inject_section",
@@ -717,4 +846,5 @@ __all__ = [
     "severity_rank",
     "sort_by_severity",
     "toggle_rule",
+    "update_rule",
 ]

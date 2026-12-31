@@ -11,6 +11,15 @@
           placeholder="跨全部分组搜索：标签 / 键名 / 说明"
           class="cfg-search"
         />
+        <n-button
+          v-if="dirty"
+          size="small"
+          :type="onlyDirty ? 'warning' : 'default'"
+          :tertiary="!onlyDirty"
+          @click="toggleOnlyDirty"
+        >
+          {{ onlyDirty ? `显示全部（已改 ${dirtyCount} 项）` : `仅看未保存 (${dirtyCount})` }}
+        </n-button>
         <div class="cfg-viewbar">
           <span class="cfg-viewhint">
             {{ simpleView ? '简单视图：每组常用项' : '专家视图：全部配置项' }}
@@ -90,7 +99,10 @@
                   v-for="(meta, key) in sec.items"
                   :key="key"
                   class="cfg-item"
-                  :class="{ wide: meta.kind === 'textarea' || meta.kind === 'tags' }"
+                  :class="{
+                    wide: meta.kind === 'textarea' || meta.kind === 'tags',
+                    dirty: isItemDirty(gname, String(key)),
+                  }"
                 >
                   <div class="cfg-item-head">
                     <span class="cfg-label">{{ meta.label || key }}</span>
@@ -105,6 +117,15 @@
                       </template>
                       <span class="tip-text">{{ meta.hint }}</span>
                     </n-tooltip>
+                    <button
+                      v-if="isItemDirty(gname, String(key))"
+                      type="button"
+                      class="cfg-revert"
+                      title="撤销此项修改，恢复上次保存的值"
+                      @click="revertItem(gname, String(key))"
+                    >
+                      已改 · 撤销
+                    </button>
                     <span class="cfg-key" :title="key">{{ key }}</span>
                   </div>
 
@@ -152,7 +173,8 @@
               </div>
             </div>
             <p v-if="!Object.keys(visibleItems(gname)).length" class="group-hint cfg-empty">
-              没有匹配「{{ search }}」的配置项。
+              <template v-if="onlyDirty">当前分组没有未保存的修改。</template>
+              <template v-else>没有匹配「{{ search }}」的配置项。</template>
             </p>
           </n-tab-pane>
         </n-tabs>
@@ -231,13 +253,13 @@ const GROUP_LABELS: Record<string, string> = {
   typing: '发送 · 延迟与防护',
 }
 const GROUP_HINTS: Record<string, string> = {
-  persona: '一个旋钮同时决定时间/情绪/主动三域；选「自定义」才完全按细分开关工作',
-  style: '风格档案、语料检索与真人感规则注入',
-  humanize: '本地规则清理 AI 写作痕迹（不调用 LLM）；规则质检开关在「说话风格与语料」分组',
-  time: '时间感知档位、间隙/节奏/历法/生活状态（墙钟由宿主提供）',
-  emotion: '单轴连续情绪温度（热聊/安抚升温、主动未回降温）与跨天冷落弧线',
-  proactive: '主动聊天预设、话题选择与轻追问',
-  typing: '极简补足式打字延迟、QQ 输入状态、消息防抖与发送纪律',
+  persona: '一个总档位同时决定时间、情绪和主动聊天风格；选「自定义」才完全按细分开关生效',
+  style: '说话风格档案、语料检索、模仿对方习惯与真人感规则开关',
+  humanize: '回复发出前的本地去痕清理（不调用 LLM）；质检开关在「说话风格与语料」分组',
+  time: '隔多久没聊、聊天热度、久别开口方式、节日历法与生活状态（墙钟由宿主提供）',
+  emotion: '心情随聊天自然起伏（热聊/安抚变开心、主动未回变低落）与跨天冷落语气',
+  proactive: '沉默后主动找人聊、免打扰时段、开场话题选择与未回轻追问',
+  typing: '拟人打字停顿、QQ「对方正在输入…」、连发消息合并（防抖）与防双发规则',
 }
 
 // 枚举型配置（schema 带 options）的人类可读标签；未列出的值原样显示。
@@ -295,6 +317,44 @@ const dirtyCount = computed(() => {
   return n
 })
 const dirty = computed(() => dirtyCount.value > 0)
+const onlyDirty = ref(false)
+
+function isItemDirty(gname: string, key: string): boolean {
+  const base = baselineSnapshot.value
+  if (loading.value || !base || !draft[gname]) return false
+  const bg = base[gname] || {}
+  return JSON.stringify(bg[key]) !== JSON.stringify(draft[gname][key])
+}
+
+function groupDirtyCount(gname: string): number {
+  const base = baselineSnapshot.value
+  if (loading.value || !base || !draft[gname]) return 0
+  const bg = base[gname] || {}
+  const items = groups.value[gname]?.items || {}
+  let n = 0
+  for (const k of Object.keys(items)) {
+    if (JSON.stringify(bg[k]) !== JSON.stringify(draft[gname][k])) n += 1
+  }
+  return n
+}
+
+function revertItem(gname: string, key: string) {
+  const base = baselineSnapshot.value
+  if (!base || !base[gname] || !(key in base[gname])) return
+  draft[gname][key] = JSON.parse(JSON.stringify(base[gname][key]))
+}
+
+function toggleOnlyDirty() {
+  onlyDirty.value = !onlyDirty.value
+  if (onlyDirty.value && groupDirtyCount(activeTab.value) === 0) {
+    const target = Object.keys(groups.value).find(g => groupDirtyCount(g) > 0)
+    if (target) activeTab.value = target
+  }
+}
+
+watch(dirtyCount, (n) => {
+  if (n === 0 && onlyDirty.value) onlyDirty.value = false
+})
 
 // v4.4.0：配置导入/导出（仅改草稿，导入后仍需手动保存）
 const importInput = ref<HTMLInputElement | null>(null)
@@ -347,7 +407,7 @@ function validateImportValue(meta: any, value: unknown): string | null {
   }
   if (kind === 'select') {
     if (typeof value !== 'string') return '需要字符串选项'
-    if (value === '') return null
+    if (value === '') return meta?.clearable === false ? '该选项不能为空' : null
     const options = Array.isArray(meta.options) ? meta.options : []
     return options.some((o: any) => o.value === value) ? null : '不在可选范围内'
   }
@@ -512,7 +572,7 @@ function visibleSections(gname: string): { title: string; items: Record<string, 
   const keys = Object.keys(items)
   if (!keys.length) return []
   const defs = EXPERT_SUBSECTIONS[gname]
-  if (simpleView.value || search.value.trim() || !defs) {
+  if (simpleView.value || search.value.trim() || onlyDirty.value || !defs) {
     return [{ title: '', items }]
   }
   const sections: { title: string; items: Record<string, any> }[] = []
@@ -556,15 +616,19 @@ watch(simpleView, (value) => {
 function visibleItems(gname: string): Record<string, any> {
   const items = groups.value[gname]?.items || {}
   const q = search.value.trim().toLowerCase()
+  const baseEntries = Object.entries(items).filter(([key]) =>
+    onlyDirty.value ? isItemDirty(gname, key) : true,
+  )
   if (q) {
     const out: Record<string, any> = {}
-    for (const [key, meta] of Object.entries(items)) {
+    for (const [key, meta] of baseEntries) {
       const hay = `${(meta as any).label || ''} ${key} ${(meta as any).hint || ''}`.toLowerCase()
       if (hay.includes(q)) out[key] = meta
     }
     return out
   }
-  if (!simpleView.value) return items
+  if (onlyDirty.value) return Object.fromEntries(baseEntries)
+  if (!simpleView.value) return Object.fromEntries(baseEntries)
   const allow = SIMPLE_KEYS[gname] || []
   const out: Record<string, any> = {}
   for (const key of allow) {
@@ -581,11 +645,13 @@ watch(search, (value) => {
   if (target) activeTab.value = target
 })
 
-// v4.7.0：搜索时在分组 tab 上显示匹配数，跨组命中不再被隐藏
+// v4.7.0：搜索时在分组 tab 上显示匹配数；有未保存修改时显示角标
 function tabLabel(gname: string, label: string): string {
   const q = search.value.trim()
-  if (!q) return label
-  return `${label} (${Object.keys(visibleItems(gname)).length})`
+  if (q) return `${label} (${Object.keys(visibleItems(gname)).length})`
+  const dc = groupDirtyCount(gname)
+  if (dc > 0) return `${label} · ${dc}`
+  return label
 }
 
 const searchGroupHits = computed(() => {
@@ -844,6 +910,25 @@ onBeforeUnmount(() => {
 }
 .cfg-item:hover {
   border-color: var(--hz-gold-border);
+}
+.cfg-item.dirty {
+  border-color: var(--hz-gold-border);
+  box-shadow: inset 3px 0 0 var(--hz-gold);
+}
+.cfg-revert {
+  border: 1px solid var(--hz-gold-border);
+  background: var(--hz-gold-soft);
+  color: var(--hz-gold);
+  border-radius: 999px;
+  padding: 1px 8px;
+  font-size: 11px;
+  line-height: 1.5;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: opacity 0.15s ease;
+}
+.cfg-revert:hover {
+  opacity: 0.85;
 }
 .cfg-item.wide {
   grid-column: 1 / -1;

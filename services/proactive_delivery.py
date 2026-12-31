@@ -252,10 +252,13 @@ async def generate_proactive_reply(
         return None, cron_event, None
 
     llm_resp = runner.get_final_llm_resp()
+    conversation = getattr(getattr(result, "provider_request", None), "conversation", None)
     if not llm_resp or not llm_resp.completion_text:
         logger.debug(f"[Humanizer] Agent 无文本响应: {umo}")
+        if cron_event is not None and not runtime["was_already_sent_by_agent"](cron_event):
+            setattr(cron_event, "_humanizer_pipeline_failed", True)
         _discard_reset()
-        return None, cron_event, None
+        return None, cron_event, conversation
 
     if str(getattr(llm_resp, "role", "") or "").strip().lower() == "err":
         logger.warning(
@@ -270,9 +273,10 @@ async def generate_proactive_reply(
 
     response_text = llm_resp.completion_text.strip()
     if not response_text:
+        if cron_event is not None and not runtime["was_already_sent_by_agent"](cron_event):
+            setattr(cron_event, "_humanizer_pipeline_failed", True)
         _discard_reset()
-        return None, cron_event, None
-    conversation = getattr(result.provider_request, "conversation", None)
+        return None, cron_event, conversation
     return response_text, cron_event, conversation
 
 

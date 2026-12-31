@@ -9,9 +9,97 @@
           <n-tag round type="warning">质检型 {{ qcCount }}</n-tag>
           <n-tag v-if="builtinCount" round>内置 {{ builtinCount }}</n-tag>
           <span class="spacer" />
+          <n-button size="small" tertiary @click="showPlayground = !showPlayground">
+            {{ showPlayground ? '收起试跑台' : '本地试跑检测' }}
+          </n-button>
           <n-button size="small" @click="load">刷新</n-button>
           <n-button size="small" type="primary" @click="openAdd">新建规则</n-button>
         </n-space>
+      </section>
+
+      <section v-if="showPlayground" class="hz-section playground-sec">
+        <n-card size="small" title="本地去痕 & 质检试跑台（0 Token · 不计入运行统计）">
+          <div class="pg-samples">
+            <span class="pg-samples-lbl">快速填充样本：</span>
+            <n-button
+              v-for="sp in playgroundSamples"
+              :key="sp.label"
+              size="tiny"
+              tertiary
+              @click="fillSample(sp.text)"
+            >
+              {{ sp.label }}
+            </n-button>
+          </div>
+          <n-input
+            v-model:value="pgText"
+            type="textarea"
+            :autosize="{ minRows: 3, maxRows: 6 }"
+            placeholder="粘贴任意一条 AI 回复，立即测试本地去痕清理与当前启用的质检规则会命中什么…"
+          />
+          <div class="pg-actions">
+            <n-button
+              size="small"
+              type="primary"
+              :loading="pgRunning"
+              :disabled="!pgText.trim()"
+              @click="runPreview"
+            >
+              立即试跑检测
+            </n-button>
+            <n-button v-if="pgResult" size="small" quaternary @click="pgResult = null">
+              清空结果
+            </n-button>
+            <span v-if="pgResult && !pgResult.humanize_enabled" class="pg-note">
+              提示：当前配置「去痕总开关」已关闭，下方仅演示开启时的清理效果
+            </span>
+          </div>
+
+          <div v-if="pgResult" class="pg-result">
+            <div class="pg-block">
+              <div class="pg-block-head">
+                <span class="pg-block-title">本地去痕结果</span>
+                <n-tag v-if="pgResult.skipped_short" size="tiny" round type="default">
+                  短文本（跳过清理，仍做质检）
+                </n-tag>
+                <n-tag v-else-if="pgResult.clean_changed" size="tiny" round type="info">
+                  已清理（命中 {{ pgResult.clean_hits.length }} 项）
+                </n-tag>
+                <n-tag v-else size="tiny" round type="success">
+                  无需清理（原样保留）
+                </n-tag>
+              </div>
+              <p class="pg-cleaned">{{ pgResult.cleaned }}</p>
+              <div v-if="pgResult.clean_hits?.length" class="pg-tags">
+                <n-tag v-for="(h, i) in pgResult.clean_hits" :key="'ch-' + i" size="tiny" round>
+                  {{ h }}
+                </n-tag>
+              </div>
+            </div>
+
+            <div class="pg-block">
+              <div class="pg-block-head">
+                <span class="pg-block-title">质检规则扫描</span>
+                <n-tag v-if="pgResult.qc_hits?.length" size="tiny" round type="warning">
+                  命中 {{ pgResult.qc_hits.length }} 条
+                </n-tag>
+                <n-tag v-else size="tiny" round type="success">
+                  全部通过
+                </n-tag>
+                <span v-if="!pgResult.qc_enabled" class="pg-note">
+                  （当前运行期质检开关未开启）
+                </span>
+              </div>
+              <div v-if="pgResult.qc_hits?.length" class="pg-qc-list">
+                <div v-for="hit in pgResult.qc_hits" :key="hit.id" class="pg-qc-row">
+                  <n-tag size="tiny" round type="warning">{{ hit.severity }} · {{ hit.name }}</n-tag>
+                  <span v-if="hit.matched" class="pg-qc-match">命中片段：「{{ hit.matched }}」</span>
+                </div>
+              </div>
+              <p v-else class="pg-empty-ok">当前启用的质检规则均未触发。</p>
+            </div>
+          </div>
+        </n-card>
       </section>
 
       <section v-if="qcByRule.length" class="hz-section qc-summary">
@@ -38,6 +126,10 @@
           </div>
         </n-card>
       </section>
+
+      <n-alert type="info" :bordered="false" class="hz-section rules-guide">
+        <b>注入型</b>在回复前告诉 AI 怎么说话（S1 核心必注 · S2 标准常驻 · S3 轮换补充）；<b>质检型</b>在回复后做扫描统计，仅记录命中用于校准规则，不会改写消息。
+      </n-alert>
 
       <section class="rules-filter">
         <n-radio-group v-model:value="filter" size="small">
@@ -90,6 +182,14 @@
                 @update:value="(v: boolean) => toggle(rule, v)"
               />
               <n-button
+                v-if="!rule.builtin"
+                size="small"
+                tertiary
+                @click="openEdit(rule)"
+              >
+                编辑
+              </n-button>
+              <n-button
                 size="small"
                 tertiary
                 type="error"
@@ -102,7 +202,7 @@
           </div>
           <p class="rule-content">{{ rule.content }}</p>
           <p v-if="rule.type === 'qc' && rule.qc_pattern" class="rule-pattern">
-            <span class="lbl">质检正则关键词：</span>{{ rule.qc_pattern }}
+            <span class="lbl">匹配关键词 / 正则：</span>{{ rule.qc_pattern }}
           </p>
           <p class="rule-id">ID：{{ rule.id }}</p>
         </n-card>
@@ -111,7 +211,7 @@
     </template>
   </n-spin>
 
-  <n-modal v-model:show="showAdd" preset="card" title="新建真人感规则" class="add-modal">
+  <n-modal v-model:show="showAdd" preset="card" :title="editingId ? '编辑自定义规则' : '新建真人感规则'" class="add-modal">
     <n-form label-placement="left" label-width="90">
       <n-form-item label="名称">
         <n-input v-model:value="draft.name" placeholder="例如：不主动提自己是 AI" />
@@ -140,7 +240,9 @@
     <template #footer>
       <n-space justify="end">
         <n-button @click="showAdd = false">取消</n-button>
-        <n-button type="primary" :loading="adding" @click="add">创建</n-button>
+        <n-button type="primary" :loading="adding" @click="saveRule">
+          {{ editingId ? '保存修改' : '创建' }}
+        </n-button>
       </n-space>
     </template>
   </n-modal>
@@ -178,12 +280,58 @@ const dialog = useDialog()
 const loading = ref(true)
 const adding = ref(false)
 const showAdd = ref(false)
+const editingId = ref('')
 const loadError = ref('')
 const keyword = ref('')
 const filter = ref<'all' | 'inject' | 'qc' | 'disabled'>('all')
 const rules = ref<any[]>([])
 const qcByRule = ref<any[]>([])
 const qcRecent = ref<any[]>([])
+
+// 零 Token 试跑台状态
+const showPlayground = ref(false)
+const pgText = ref('')
+const pgRunning = ref(false)
+const pgResult = ref<any>(null)
+const playgroundSamples = [
+  {
+    label: '客服腔 + AI 自称',
+    text: '您好！很高兴为您服务。作为一个AI助手，希望能对您有所帮助，如有需要请随时告诉我！',
+  },
+  {
+    label: '省略号开头',
+    text: '……其实我刚才一直在想这件事，感觉有点说不上来呢。',
+  },
+  {
+    label: '宏大列举 + 双破折号',
+    text: '首先，这件事具有深远意义；其次，它标志着全新阶段——不仅如此——最后，我们应当保持乐观。',
+  },
+]
+
+function fillSample(text: string) {
+  pgText.value = text
+  runPreview()
+}
+
+async function runPreview() {
+  if (!pgText.value.trim()) return
+  pgRunning.value = true
+  try {
+    const res: any = await apiPost('rules/save', {
+      action: 'preview',
+      text: pgText.value,
+    })
+    if (res && res.ok) {
+      pgResult.value = res
+    } else {
+      message.error((res && res.error) || '试跑失败')
+    }
+  } catch (e: any) {
+    message.error('试跑失败：' + (e?.message || e))
+  } finally {
+    pgRunning.value = false
+  }
+}
 const qcHitsMap = computed(() => {
   const m: Record<string, number> = {}
   for (const item of qcByRule.value) {
@@ -211,13 +359,13 @@ const draft = reactive({
 })
 
 const typeOptions = [
-  { label: '注入型（约束生成）', value: 'inject' },
-  { label: '质检型（事后检测）', value: 'qc' },
+  { label: '注入型（生成前约束说话方式）', value: 'inject' },
+  { label: '质检型（生成后扫描记录，不改写）', value: 'qc' },
 ]
 const severityOptions = [
-  { label: 'S1 严格', value: 'S1' },
-  { label: 'S2 标准', value: 'S2' },
-  { label: 'S3 轻微', value: 'S3' },
+  { label: 'S1 核心必注', value: 'S1' },
+  { label: 'S2 标准常驻', value: 'S2' },
+  { label: 'S3 轮换补充', value: 'S3' },
 ]
 
 const enabledCount = computed(() => rules.value.filter(r => r.enabled).length)
@@ -260,14 +408,19 @@ async function load() {
 }
 
 async function apply(payload: Record<string, unknown>, okText: string) {
-  const res: any = await apiPost('rules/save', payload)
-  if (res && res.ok) {
-    rules.value = res.rules || []
-    message.success(okText)
-    return true
+  try {
+    const res: any = await apiPost('rules/save', payload)
+    if (res && res.ok) {
+      rules.value = res.rules || []
+      message.success(okText)
+      return true
+    }
+    message.error((res && res.error) || '操作失败')
+    return false
+  } catch (e: any) {
+    message.error('操作失败：' + (e?.message || e))
+    return false
   }
-  message.error((res && res.error) || '操作失败')
-  return false
 }
 
 async function toggle(rule: any, enabled: boolean) {
@@ -290,6 +443,7 @@ function remove(rule: any) {
 }
 
 function openAdd() {
+  editingId.value = ''
   draft.name = ''
   draft.type = 'inject'
   draft.severity = 'S2'
@@ -298,7 +452,17 @@ function openAdd() {
   showAdd.value = true
 }
 
-async function add() {
+function openEdit(rule: any) {
+  editingId.value = String(rule.id || '')
+  draft.name = String(rule.name || '')
+  draft.type = String(rule.type || 'inject')
+  draft.severity = String(rule.severity || 'S2')
+  draft.content = String(rule.content || '')
+  draft.qc_pattern = String(rule.qc_pattern || '')
+  showAdd.value = true
+}
+
+async function saveRule() {
   if (!draft.name.trim()) {
     message.warning('名称不能为空')
     return
@@ -309,18 +473,24 @@ async function add() {
   }
   adding.value = true
   try {
+    const isEdit = !!editingId.value
+    const payload: Record<string, unknown> = {
+      action: isEdit ? 'edit' : 'add',
+      name: draft.name.trim(),
+      type: draft.type,
+      severity: draft.severity,
+      content: draft.content.trim(),
+      qc_pattern: draft.qc_pattern.trim(),
+    }
+    if (isEdit) payload.key = editingId.value
     const ok = await apply(
-      {
-        action: 'add',
-        name: draft.name.trim(),
-        type: draft.type,
-        severity: draft.severity,
-        content: draft.content.trim(),
-        qc_pattern: draft.qc_pattern.trim(),
-      },
-      `已创建「${draft.name.trim()}」`,
+      payload,
+      isEdit ? `已更新「${draft.name.trim()}」` : `已创建「${draft.name.trim()}」`,
     )
-    if (ok) showAdd.value = false
+    if (ok) {
+      showAdd.value = false
+      editingId.value = ''
+    }
   } finally {
     adding.value = false
   }
@@ -430,5 +600,97 @@ onMounted(load)
 }
 .add-modal {
   max-width: 640px;
+}
+.playground-sec {
+  margin-bottom: 16px;
+}
+.pg-samples {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+.pg-samples-lbl {
+  font-size: 12px;
+  color: var(--hz-text-3);
+}
+.pg-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+}
+.pg-note {
+  font-size: 11.5px;
+  color: var(--hz-text-3);
+}
+.pg-result {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--hz-hairline);
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+@media (max-width: 760px) {
+  .pg-result {
+    grid-template-columns: 1fr;
+  }
+}
+.pg-block {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--hz-card-2);
+  border: 1px solid var(--hz-hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.pg-block-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.pg-block-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--hz-text);
+}
+.pg-cleaned {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.65;
+  color: var(--hz-text-2);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.pg-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.pg-qc-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.pg-qc-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+.pg-qc-match {
+  color: var(--hz-text-2);
+  word-break: break-word;
+}
+.pg-empty-ok {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--hz-text-3);
 }
 </style>

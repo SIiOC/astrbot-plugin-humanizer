@@ -385,6 +385,7 @@ export function playPianoNote(freq: number, noteLabel?: string) {
   const ctx = getAudioContext()
   if (ctx) {
     try {
+      if (activeGains.length > 64) activeGains.splice(0, activeGains.length - 32)
       schedulePianoVoice(ctx, freq, ctx.currentTime + 0.005, 0.9, 0.14)
     } catch {
       /* 浏览器自动播放受限或不支持 AudioContext 时静默忽略 */
@@ -442,15 +443,22 @@ export function playMoonlightArpeggio(onStep?: (note: string) => void): boolean 
     activeTimers.push(tid)
   })
   const doneTid = window.setTimeout(() => {
-    if (gen === playbackGeneration) playingTrack.value = null
+    if (gen === playbackGeneration) {
+      playingTrack.value = null
+      activeGains.length = 0
+      activeTimers.length = 0
+    }
   }, Math.round((arp.length * stepSec + 1.0) * 1000))
   activeTimers.push(doneTid)
   return true
 }
 
-function playHaruhikageSynth(onStep?: (note: string) => void) {
+function playHaruhikageSynth(onStep?: (note: string) => void): boolean {
   const ctx = getAudioContext()
-  if (!ctx) return
+  if (!ctx) {
+    playingTrack.value = null
+    return false
+  }
   const gen = playbackGeneration
   playingTrack.value = 'haruhikage'
   const t0 = ctx.currentTime + 0.04
@@ -554,9 +562,14 @@ function playHaruhikageSynth(onStep?: (note: string) => void) {
   activeTimers.push(endTid)
 
   const doneTid = window.setTimeout(() => {
-    if (gen === playbackGeneration) playingTrack.value = null
+    if (gen === playbackGeneration) {
+      playingTrack.value = null
+      activeGains.length = 0
+      activeTimers.length = 0
+    }
   }, Math.round((endAt + 2.0) * 1000))
   activeTimers.push(doneTid)
+  return true
 }
 
 export function playHaruhikageSnippet(onStep?: (note: string) => void): boolean {
@@ -570,11 +583,33 @@ export function playHaruhikageSnippet(onStep?: (note: string) => void): boolean 
 
   if (customAudioName.value) {
     lastNote.value = `原曲 · ${customAudioName.value}`
+    let fellBack = false
+    const fallbackToSynth = () => {
+      if (fellBack || gen !== playbackGeneration) return
+      fellBack = true
+      if (activeHtmlAudio) {
+        try {
+          activeHtmlAudio.pause()
+        } catch {
+          /* 忽略 */
+        }
+        activeHtmlAudio = null
+      }
+      if (activeObjectUrl) {
+        try {
+          URL.revokeObjectURL(activeObjectUrl)
+        } catch {
+          /* 忽略 */
+        }
+        activeObjectUrl = ''
+      }
+      playHaruhikageSynth(onStep)
+    }
     getAudioBlob()
       .then(blob => {
         if (gen !== playbackGeneration) return
         if (!blob) {
-          playHaruhikageSynth(onStep)
+          fallbackToSynth()
           return
         }
         const url = URL.createObjectURL(blob)
@@ -585,21 +620,14 @@ export function playHaruhikageSnippet(onStep?: (note: string) => void): boolean 
         el.onended = () => {
           if (gen === playbackGeneration) stopSakikoAudio()
         }
-        el.onerror = () => {
-          if (gen === playbackGeneration) playHaruhikageSynth(onStep)
-        }
-        el.play().catch(() => {
-          if (gen === playbackGeneration) playHaruhikageSynth(onStep)
-        })
+        el.onerror = fallbackToSynth
+        el.play().catch(fallbackToSynth)
       })
-      .catch(() => {
-        if (gen === playbackGeneration) playHaruhikageSynth(onStep)
-      })
+      .catch(fallbackToSynth)
     return true
   }
 
-  playHaruhikageSynth(onStep)
-  return true
+  return playHaruhikageSynth(onStep)
 }
 
 export async function saveCustomHaruhikageAudio(file: File): Promise<boolean> {

@@ -28,7 +28,7 @@ _THROAT_CLEARING = [
     re.compile(r"^(Can we talk about[,\s]+)", re.I),
     re.compile(r"^(Here's what I find interesting\s*[:]\s*)", re.I),
     re.compile(r"^(Here's the problem though\s*[:]\s*)", re.I),
-    re.compile(r"^(Look[,\s]+)", re.I),
+    re.compile(r"^(Look\s*,\s+)", re.I),
     # "Simply put," 是固定短语，整体删除（只删副词会留下破碎的 "Put,"）
     re.compile(r"^(Simply put\s*[,:：]\s*)", re.I),
 ]
@@ -108,7 +108,7 @@ _ADVERBS = [
 # 仅当被删副词位于句首（全文开头或句子边界后）时，将下一个字母大写，
 # 保证句子规整；句中删除不改动原文大小写。
 _ADVERB_PATTERN = re.compile(
-    r"(^|[.!?]\s*)?(?:literally|simply|fundamentally|inherently|inevitably|interestingly|importantly|crucially)\b,?(\s+)([A-Za-z])",
+    r"(^|[.!?]\s*)?\b(?:literally|simply|fundamentally|inherently|inevitably|interestingly|importantly|crucially)\b,?(\s+)([A-Za-z])",
     re.I,
 )
 
@@ -217,8 +217,9 @@ EN_STAGES = [
 
 def clean_en(text: str) -> str:
     """按顺序执行全部英文规则。"""
+    orig = text
     for _, fn in EN_STAGES:
         text = fn(text)
     cleaned = text.strip()
     # 防御：整段被规则删空时返回原文，避免把 AI 回复清空
-    return cleaned if cleaned else text
+    return cleaned if cleaned else orig

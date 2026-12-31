@@ -193,7 +193,9 @@ def next_quiet_end(now: datetime, quiet: str) -> datetime | None:
             end_day = now.date()
         else:
             end_day = now.date() if nt <= t2 else now.date() + timedelta(days=1)
-        ends.append(datetime(end_day.year, end_day.month, end_day.day, p2[0], p2[1]))
+        ends.append(
+            datetime(end_day.year, end_day.month, end_day.day, p2[0], p2[1], tzinfo=now.tzinfo)
+        )
     if not ends:
         return None
     return max(ends)
@@ -217,7 +219,7 @@ def next_active_start(now: datetime, active: str) -> datetime | None:
             d = (now + timedelta(days=delta)).date()
             if days is not None and d.weekday() not in days:
                 continue
-            start = datetime(d.year, d.month, d.day, t1.hour, t1.minute)
+            start = datetime(d.year, d.month, d.day, t1.hour, t1.minute, tzinfo=now.tzinfo)
             if start > now:
                 starts.append(start)
                 break

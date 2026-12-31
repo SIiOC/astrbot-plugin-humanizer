@@ -423,6 +423,11 @@ class KBService:
         self.ready.pop(kb_name, None)
         self.rerank_applied.pop(kb_name, None)
         self.index_state.pop(kb_name, None)
+        forced = getattr(self, "_force_rebuild", None)
+        if not isinstance(forced, set):
+            forced = set()
+            self._force_rebuild = forced
+        forced.add(kb_name)
         self.persist_index_state()
 
     def shutdown(self) -> list[Any]:
@@ -617,12 +622,17 @@ class KBService:
                 if (need_description or need_rerank) and hasattr(manager, "update_kb"):
                     try:
                         kb_id = self._get_attr(inner, "kb_id", "")
+                        effective_rerank = (
+                            wanted_rerank
+                            if wanted_rerank is not None
+                            else self._get_attr(inner, "rerank_provider_id", None)
+                        )
                         updated = await self._maybe_await(
                             manager.update_kb(
                                 kb_id,
                                 kb_name,
                                 description=description,
-                                rerank_provider_id=wanted_rerank,
+                                rerank_provider_id=effective_rerank,
                             )
                         )
                         if updated is not None and updated is not kb:
@@ -692,7 +702,9 @@ class KBService:
                         expected = (len(group_texts) + group_size - 1) // group_size
                         statuses.append((prefix, group_texts, actual >= expected))
                     complete = bool(statuses and all(ok for _, _, ok in statuses))
-                    if complete and (fp_match or marker is None):
+                    forced_set = getattr(self, "_force_rebuild", None)
+                    is_forced = isinstance(forced_set, set) and kb_name in forced_set
+                    if not is_forced and complete and (fp_match or marker is None):
                         if not self._current_generation(kb_name, generation):
                             return
                         self.ready[kb_name] = True
@@ -710,8 +722,10 @@ class KBService:
                                 f"[HumanStyle] 知识库 {kb_name} 指纹一致且批数齐全，跳过上传",
                             )
                         return
+                    if is_forced:
+                        forced_set.discard(kb_name)
                     for prefix, group_texts, is_complete in statuses:
-                        if is_complete and fp_match:
+                        if not is_forced and is_complete and fp_match:
                             # v4.3.13（B-6）：部分分组缺失恢复时，已完整的分组既不删也不重复上传
                             groups_to_skip_upload.add(prefix)
                             continue

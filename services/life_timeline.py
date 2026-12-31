@@ -77,6 +77,8 @@ def life_block(
     now_fn: Any = now_cn,
 ) -> str:
     """构建基础生活状态文本（v2.5 日程模板；v4.3.13 统一东八区 now_cn）。"""
+    if not plugin._time_flag("enable_life", True):
+        return ""
     try:
         schedule = str(plugin._life("schedule") or "").strip() or None
         fallback = str(plugin._life("fallback_doing") or "").strip()
@@ -356,7 +358,9 @@ async def life_daily_loop(plugin: Any, *, now_fn: Any = now_cn) -> None:
             if target <= now:
                 target += timedelta(days=1)
             await asyncio.sleep(max(1.0, (target - now).total_seconds()))
-            if not bool(plugin._life("enable_llm_timeline", False)):
+            if not bool(plugin._time_flag("enable_life", True)) or not bool(
+                plugin._life("enable_llm_timeline", False)
+            ):
                 continue
             now = now_fn()
             date = now.date().isoformat()

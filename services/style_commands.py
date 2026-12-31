@@ -249,6 +249,9 @@ async def cmd_style_import_colleague(
         return
     name = parts[0].strip()
     body = parts[1].strip()
+    if len(name) > 32:
+        await event.send(_plain_chain("风格名最多 32 个字符，请换一个更短的名称。"))
+        return
     if plugin._building:
         await event.send(_plain_chain("已有提炼任务在运行，请稍后再试。"))
         return
@@ -609,8 +612,12 @@ async def cmd_style_refine(
     candidate = plugin._resolve_allowed_corpus_path(body)
     if candidate:
         try:
+            _max_bytes = 1024 * 1024
+            if os.path.getsize(candidate) > _max_bytes:
+                await event.send(_plain_chain("语料文件超过 1MB 上限，请精简后再融合。"))
+                return
             with open(candidate, "r", encoding="utf-8", errors="replace") as f:
-                text = f.read()
+                text = f.read(_max_bytes + 1)
             filename = os.path.basename(candidate)
         except OSError as e:
             await event.send(_plain_chain(f"读取文件失败：{e}"))
@@ -624,10 +631,10 @@ async def cmd_style_refine(
         return
     append_pairs_to_pool(plugin._user_corpus_path, pairs)
     plugin._invalidate_kb_index()
-    all_new = []
-    for u, a in pairs:
-        all_new.append(u)
-        all_new.append(a)
+    # 仅采样真实人类表达侧，避免把历史 AI 侧回复混入风格提炼
+    all_new = [u for u, _a in pairs if str(u or "").strip()]
+    if not all_new:
+        all_new = [a for _u, a in pairs if str(a or "").strip()]
     rng = random.Random(42)
     sentences = rng.sample(all_new, min(60, len(all_new)))
     prompt = build_refine_prompt(profile, sentences)

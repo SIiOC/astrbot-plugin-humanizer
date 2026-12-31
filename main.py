@@ -142,18 +142,20 @@ from humanizer_core.kb_state import (
 )
 from humanizer_core.llm_calls import invoke_llm
 from humanizer_core.humaneness_rules import (
-    add_rule,
-    delete_rule,
+    apply_rule_action,
     load_rules,
     migrate_builtins,
+    preview_rules_dry_run,
     qc_violations,
     render_inject_section,
     save_rules,
     select_inject_subset,
-    toggle_rule,
 )
 from humanizer_core.retrieval_plan import (
+    augment_short_query,
+    clamp_phrase_topk,
     clamp_top_k,
+    is_trivial_filler_query,
     query_digest,
     resolve_candidates,
     resolve_retrieval_timeout,
@@ -284,7 +286,10 @@ from style_core.profiles import (
     validate_profile,
 )
 from style_core.retrieve import (
+    FETCH_MULTIPLIER,
+    MAX_RESULTS,
     build_kb_desc,
+    extract_section_examples,
     flatten_content_rows,
     retrieve_section,
     sanitize_kb_name,
@@ -1254,8 +1259,8 @@ class HumanizerPlugin(Star):
         min_msgs = int(
             self._group_num("style", "lang_mirror_min_msgs", 30, cast=int) or 30
         )
-        topk = int(
-            self._group_num("style", "lang_mirror_topk", 3, cast=int) or 3
+        topk = clamp_phrase_topk(
+            self._group_num("style", "lang_mirror_topk", 3, cast=int)
         )
         return self._lang_mirror.text_for(umo, min_msgs=min_msgs, topk=topk)
 
@@ -1264,25 +1269,7 @@ class HumanizerPlugin(Star):
 
     def _rules_apply(self, action: str, payload: dict) -> tuple[bool, str]:
         """统一规则操作入口（命令与 web_api 共用）：变更 + 即时落盘。"""
-        action = (action or "").strip().lower()
-        rules = self._humaneness_rules
-        if action == "add":
-            rules, err = add_rule(
-                rules,
-                str(payload.get("name", "")),
-                str(payload.get("type", "")),
-                str(payload.get("content", "")),
-                str(payload.get("qc_pattern", "")),
-                severity=str(payload.get("severity") or ""),
-            )
-        elif action == "delete":
-            rules, err = delete_rule(rules, str(payload.get("key", "")))
-        elif action == "enable":
-            rules, err = toggle_rule(rules, str(payload.get("key", "")), True)
-        elif action == "disable":
-            rules, err = toggle_rule(rules, str(payload.get("key", "")), False)
-        else:
-            return False, f"未知操作 {action!r}"
+        rules, err = apply_rule_action(self._humaneness_rules, action, payload)
         if err:
             return False, err
         self._humaneness_rules = rules
@@ -1606,16 +1593,27 @@ class HumanizerPlugin(Star):
                     self._save_proactive_state()
                 if self._time_store is not None and self._time_dirty:
                     kept = self._time_store.prune(self._last_seen, time.time())
-                    self._time_store.save(
-                        kept,
-                        TimeStateStore.restrict(self._user_last_ts, kept),
-                        TimeStateStore.restrict(self._ai_last_ts, kept),
+                    u_kept = TimeStateStore.restrict(self._user_last_ts, kept)
+                    a_kept = TimeStateStore.restrict(self._ai_last_ts, kept)
+                    self._last_seen.clear()
+                    self._last_seen.update(kept)
+                    self._prev_seen.clear()
+                    self._prev_seen.update(TimeStateStore.restrict(self._prev_seen, kept))
+                    self._user_last_ts.clear()
+                    self._user_last_ts.update(u_kept)
+                    self._prev_user_last_ts.clear()
+                    self._prev_user_last_ts.update(
+                        TimeStateStore.restrict(self._prev_user_last_ts, kept)
                     )
+                    self._ai_last_ts.clear()
+                    self._ai_last_ts.update(a_kept)
+                    self._time_store.save(kept, u_kept, a_kept)
                     self._time_dirty = False
                 if self._persona_store is not None and self._persona_dirty:
-                    self._persona_store.save(
-                        self._persona_store.prune(self._emotions, time.time())
-                    )
+                    emo_kept = self._persona_store.prune(self._emotions, time.time())
+                    self._emotions.clear()
+                    self._emotions.update(emo_kept)
+                    self._persona_store.save(emo_kept)
                     self._persona_dirty = False
                 # v3.9.1：语言画像搭车刷盘（30 天陈旧画像剪枝）
                 # v3.9.5 修复：剪枝结果必须回写内存（长期运行不释放会无限累积）。
@@ -1642,19 +1640,30 @@ class HumanizerPlugin(Star):
         try:
             if self._time_store is not None:
                 kept = self._time_store.prune(self._last_seen, time.time())
-                self._time_store.save(
-                    kept,
-                    TimeStateStore.restrict(self._user_last_ts, kept),
-                    TimeStateStore.restrict(self._ai_last_ts, kept),
+                u_kept = TimeStateStore.restrict(self._user_last_ts, kept)
+                a_kept = TimeStateStore.restrict(self._ai_last_ts, kept)
+                self._last_seen.clear()
+                self._last_seen.update(kept)
+                self._prev_seen.clear()
+                self._prev_seen.update(TimeStateStore.restrict(self._prev_seen, kept))
+                self._user_last_ts.clear()
+                self._user_last_ts.update(u_kept)
+                self._prev_user_last_ts.clear()
+                self._prev_user_last_ts.update(
+                    TimeStateStore.restrict(self._prev_user_last_ts, kept)
                 )
+                self._ai_last_ts.clear()
+                self._ai_last_ts.update(a_kept)
+                self._time_store.save(kept, u_kept, a_kept)
                 self._time_dirty = False
         except Exception as e:  # noqa: BLE001
             logger.debug(f"[Humanizer] 时间状态落盘失败: {e}")
         try:
             if self._persona_store is not None:
-                self._persona_store.save(
-                    self._persona_store.prune(self._emotions, time.time())
-                )
+                emo_kept = self._persona_store.prune(self._emotions, time.time())
+                self._emotions.clear()
+                self._emotions.update(emo_kept)
+                self._persona_store.save(emo_kept)
                 self._persona_dirty = False
         except Exception as e:  # noqa: BLE001
             logger.debug(f"[Humanizer] persona_state 落盘失败: {e}")
@@ -1910,7 +1919,16 @@ class HumanizerPlugin(Star):
             return
 
         # 4. 空内容消息（表情/语音/文件等非文本非图片组件）：
-        #    有活跃会话则吸收（连同扩展组件一并登记并重置计时器），无会话则放行
+        #    先放行非消息类协议事件（如戳一戳、在线状态、未启用感知的 notice/request/meta_event），
+        #    避免防抖窗口吞掉并静音下游事件插件；仅对真实空文本消息做活跃会话吸收。
+        _raw_ev = getattr(getattr(event, "message_obj", None), "raw_message", None)
+        _post_type = (
+            str(_raw_ev.get("post_type") or "").lower()
+            if isinstance(_raw_ev, dict)
+            else ""
+        )
+        if _post_type in ("notice", "request", "meta_event"):
+            return
         _msg_ts = getattr(getattr(event, "message_obj", None), "timestamp", None)
         if not raw_text and not has_image:
             if self._debounce_engine.absorb_activity(
@@ -2186,7 +2204,7 @@ class HumanizerPlugin(Star):
                     active_spec = str(
                         self._p("proactive_active_hours") or ""
                     ).strip()
-                    now_dt = datetime.now()
+                    now_dt = now_cn()
                     in_active = in_active_window(now_dt, active_spec)
                     # v3.5.2：此处原有的一次落盘已收敛到 _time_flush_loop
                     #（30s 窗口等价：发送期间的重排本就不在旧保存点覆盖内）。
@@ -2197,6 +2215,7 @@ class HumanizerPlugin(Star):
                     allowlist = normalize_allowlist(
                         self._p("proactive_session_allowlist")
                     )
+                    max_unanswered = self._p_int("proactive_max_unanswered", 6)
                     for umo, next_ts in list(self._next_trigger_ts.items()):
                         # v4.3.9（R8-B P1-1）：tick 顶部的 now_ts/now_dt/in_active
                         # 到这里可能已陈旧——同一 tick 内前一个会话的生成+发送
@@ -2204,7 +2223,7 @@ class HumanizerPlugin(Star):
                         # 仍用旧时钟（live 因白名单只剩 1 个会话未暴露）。
                         # 每会话重取一次，成本可忽略。
                         now_ts = time.time()
-                        now_dt = datetime.now()
+                        now_dt = now_cn()
                         in_active = in_active_window(now_dt, active_spec)
                         # v3.2 白名单闸门放在到期判断之前：白名单一旦配置，其外
                         # 会话的既有条目（含未到期的）在当前 tick 即被清空——否则
@@ -2241,7 +2260,6 @@ class HumanizerPlugin(Star):
                                 )
                                 self._state_dirty = True
                             continue
-                        max_unanswered = self._p_int("proactive_max_unanswered", 6)
                         cold_war_bypass = ""
                         if (
                             max_unanswered > 0
@@ -2281,8 +2299,16 @@ class HumanizerPlugin(Star):
                         for umo, fu in list(self._proactive_followups.items()):
                             # v4.3.9（R8-B P1-1）：同常规循环，追问分支也要重取时钟。
                             now_ts = time.time()
-                            now_dt = datetime.now()
+                            now_dt = now_cn()
                             in_active = in_active_window(now_dt, active_spec)
+                            if (
+                                max_unanswered > 0
+                                and int(self._proactive_state.unanswered.get(umo, 0) or 0)
+                                >= max_unanswered
+                            ):
+                                self._proactive_state.drop_followup(umo)
+                                self._state_dirty = True
+                                continue
                             armed_ts = float(fu.get("armed_ts") or 0.0)
                             if self._last_user_ts.get(umo, 0.0) >= armed_ts:
                                 self._proactive_state.drop_followup(umo)
@@ -2417,7 +2443,7 @@ class HumanizerPlugin(Star):
                 # v2.4.0：投递时刻（生成即投递）的当前时间指令——免打扰压单后
                 # 凌晨触发、早晨送达时，模型会按实际送达时刻调整问候语境，不再
                 # 沿用历史「晚安」产出睡前内容。生成与发送同刻，时间即投递时间。
-                current_time=current_time_block(datetime.now()),
+                current_time=current_time_block(now_cn()),
                 # v2.5：动态一天状态块——仅当模板含 {life} 占位符时替换
                 #（主动消息走 Agent Pipeline 时 on_llm_request 钩子已把生活
                 # 状态注入 LLM 请求，这里不重复无条件追加；用户模板显式
@@ -2500,6 +2526,34 @@ class HumanizerPlugin(Star):
                             umo, prompt, run_state=_pipeline_run_state
                         )
                     )
+                    # P0 修复：优先检查 agent 工具是否已在生成期直发给用户（即使末轮正文
+                    # 为空或未过质检，用户也已实际收到消息，绝不能落回轻量路径双发）。
+                    if was_already_sent_by_agent(cron_event):
+                        logger.warning(
+                            f"[Humanizer] 主动消息已由 agent 工具直发，跳过管线重发({umo})"
+                        )
+                        _tool_text = strip_reasoning_markers(response_text or "").strip()
+                        if _tool_text:
+                            await self._save_proactive_history(
+                                umo, _tool_text, conversation
+                            )
+                            _rec_sent = getattr(self, "_record_proactive_sent", None)
+                            if callable(_rec_sent):
+                                _rec_sent(umo, _tool_text)
+                        if isinstance(getattr(self, "_ai_last_ts", None), dict):
+                            self._ai_last_ts[umo] = time.time()
+                            self._time_dirty = True
+                        if cold_war_stage_sent:
+                            self._bump_unanswered(
+                                umo,
+                                started_ts,
+                                followup_stage,
+                                cold_war_stage_sent=cold_war_stage_sent,
+                            )
+                        else:
+                            self._bump_unanswered(umo, started_ts, followup_stage)
+                        self._bump_stats("proactive_sent")
+                        return True
                     if response_text:
                         # 发送前剥离残留思维链（推理模型可能把思考拼进 completion_text）
                         response_text = strip_reasoning_markers(response_text)
@@ -2547,33 +2601,6 @@ class HumanizerPlugin(Star):
                         # v4.1.9：与轻量回退路径共用同一去痕入口，保证主动消息
                         # 是否清理只取决于润色开关/最小长度，而不取决于走哪条路径
                         response_text = self._humanize_proactive_text(response_text)
-                        # v3.2 插话丢弃（2/3）+ 输入让位：生成耗时数十秒，期间
-                        # 用户发言或正在输入就不发——刚说完"在忙"又收到殷勤
-                        # 问候是最出戏的失真。防抖合并使插话信号晚到几秒，但
-                        # "是否存在更晚发言"的判定不受影响。
-                        # v4.3.13（C-1）：先检查 agent 工具是否已在生成期直发给用户，
-                        # 避免改写后的最终回复经 _send_via_stages 再次发出一遍造成双发。
-                        if was_already_sent_by_agent(cron_event):
-                            logger.warning(
-                                f"[Humanizer] 主动消息已由 agent 工具直发，跳过管线重发({umo})"
-                            )
-                            await self._save_proactive_history(
-                                umo, response_text, conversation
-                            )
-                            _rec_sent = getattr(self, "_record_proactive_sent", None)
-                            if callable(_rec_sent):
-                                _rec_sent(umo, response_text)
-                            if cold_war_stage_sent:
-                                self._bump_unanswered(
-                                    umo,
-                                    started_ts,
-                                    followup_stage,
-                                    cold_war_stage_sent=cold_war_stage_sent,
-                                )
-                            else:
-                                self._bump_unanswered(umo, started_ts, followup_stage)
-                            self._bump_stats("proactive_sent")
-                            return True
                         if self._proactive_send_aborted(umo, started_ts):
                             return False
                         sent = await self._send_via_stages(cron_event, response_text)
@@ -2585,6 +2612,9 @@ class HumanizerPlugin(Star):
                             _rec_sent = getattr(self, "_record_proactive_sent", None)
                             if callable(_rec_sent):
                                 _rec_sent(umo, response_text)
+                            if isinstance(getattr(self, "_ai_last_ts", None), dict):
+                                self._ai_last_ts[umo] = time.time()
+                                self._time_dirty = True
                             if cold_war_stage_sent:
                                 self._bump_unanswered(
                                     umo,
@@ -2626,6 +2656,9 @@ class HumanizerPlugin(Star):
                             _rec_sent = getattr(self, "_record_proactive_sent", None)
                             if callable(_rec_sent):
                                 _rec_sent(umo, response_text)
+                            if isinstance(getattr(self, "_ai_last_ts", None), dict):
+                                self._ai_last_ts[umo] = time.time()
+                                self._time_dirty = True
                             if cold_war_stage_sent:
                                 self._bump_unanswered(
                                     umo,
@@ -2641,6 +2674,8 @@ class HumanizerPlugin(Star):
                                 f"已走直发兜底成功: {umo}"
                             )
                             return True
+                    elif _pipeline_run_state.get("llm_invoked"):
+                        _pipeline_failed = True
                         logger.warning(
                             f"[Humanizer] 主动聊天发送未确认（pipeline+兜底均失败）: {umo}"
                         )
@@ -2833,6 +2868,9 @@ class HumanizerPlugin(Star):
                 _rec_sent = getattr(self, "_record_proactive_sent", None)
                 if callable(_rec_sent):
                     _rec_sent(umo, cleaned)
+                if isinstance(getattr(self, "_ai_last_ts", None), dict):
+                    self._ai_last_ts[umo] = time.time()
+                    self._time_dirty = True
                 if cold_war_stage_sent:
                     self._bump_unanswered(
                         umo,
@@ -3182,22 +3220,21 @@ class HumanizerPlugin(Star):
             min_length = int(self._h("min_length", 8) or 8)
         except (TypeError, ValueError):
             min_length = 8
-        if len(text.strip()) < min_length:
-            return
 
-        # 规则清理（免费、即时）：v4.1.0 起不再有 LLM 深度改写，回复只走本路径。
+        # 规则清理（免费、即时）：短于最小长度时跳过清理，但仍执行下方质检观测。
         final: str | None = None
-        cleaned, hits = humanize_text_detailed(
-            text, remove_emoji=bool(self._h("remove_emoji", True))
-        )
-        if hits and self._h("debug", False):
-            logger.info(
-                f"[Humanizer] 规则命中 {hits}: {text[:60]!r} -> {cleaned[:80]!r}"
+        if len(text.strip()) >= min_length:
+            cleaned, hits = humanize_text_detailed(
+                text, remove_emoji=bool(self._h("remove_emoji", True))
             )
-            self._record_cleanup(text, cleaned, hits)
-        if cleaned != text:
-            self._bump_stats("rules_hit")
-            final = cleaned
+            if hits and self._h("debug", False):
+                logger.info(
+                    f"[Humanizer] 规则命中 {hits}: {text[:60]!r} -> {cleaned[:80]!r}"
+                )
+                self._record_cleanup(text, cleaned, hits)
+            if cleaned != text:
+                self._bump_stats("rules_hit")
+                final = cleaned
 
         # 真人感规则质检（QC 型，默认关）：只检测计数与日志，不改写不吞消息。
         await self._qc_rules_pass(final if final is not None else text)
@@ -3772,8 +3809,14 @@ class HumanizerPlugin(Star):
 
         now = _time.time()
         silence = self._p_int("silence_after_minutes", 45)
-        hot_r = self._time("rhythm_hot_ratio", 0.2)
-        cold_r = self._time("rhythm_cold_ratio", 0.667)
+        try:
+            hot_r = float(self._time("rhythm_hot_ratio", 0.2))
+        except (TypeError, ValueError):
+            hot_r = 0.2
+        try:
+            cold_r = float(self._time("rhythm_cold_ratio", 0.667))
+        except (TypeError, ValueError):
+            cold_r = 0.667
 
         rhythm = {"mode": "cold", "score": 15.0}
         # 最近活跃会话（prev_seen 与 gap 文案同源，恒-hot 防线契约钉死此形态）
@@ -4116,6 +4159,20 @@ class HumanizerPlugin(Star):
     def web_rules_apply(self, action: str, payload: dict) -> tuple[bool, str]:
         """规则增删改（控制台出口，薄封装 _rules_apply）。"""
         return self._rules_apply(action, payload)
+
+    def web_rules_preview(self, text: str) -> dict:
+        """零 LLM 本地试跑（只读，不自增统计）。"""
+        try:
+            min_len = int(self._h("min_length", 8) or 8)
+        except (TypeError, ValueError):
+            min_len = 8
+        return preview_rules_dry_run(
+            text, self._humaneness_rules,
+            remove_emoji=bool(self._h("remove_emoji", True)),
+            min_length=min_len,
+            humanize_enabled=bool(self._h("enabled", True)),
+            qc_enabled=bool(self._rh("qc_enable", False)),
+        )
 
     async def web_build_profile(self, name: str, sample: int = 50) -> None:
         """从语料提炼风格档案（控制台触发出口，无 reply_to）。"""
@@ -4521,6 +4578,13 @@ class HumanizerPlugin(Star):
             if gates["rhythm"] and umo and not untracked_group:
                 try:
                     snap = self._time_snapshot(umo)
+                    if is_cron:
+                        snap = TimeContextSnapshot(
+                            prev_seen=snap.last_seen,
+                            last_seen=snap.last_seen,
+                            user_last_ts=snap.user_last_ts,
+                            ai_last_ts=snap.ai_last_ts,
+                        )
                     heat = rhythm_heat(
                         time.time(),
                         snap.prev_seen,
@@ -4536,6 +4600,13 @@ class HumanizerPlugin(Star):
             if gates["continuity"] and umo and not untracked_group:
                 try:
                     snap = self._time_snapshot(umo)
+                    if is_cron:
+                        snap = TimeContextSnapshot(
+                            prev_seen=snap.last_seen,
+                            last_seen=snap.last_seen,
+                            user_last_ts=snap.user_last_ts,
+                            ai_last_ts=snap.ai_last_ts,
+                        )
                     continuity_line = continuity_text(
                         snap.prev_seen,
                         time.time(),
@@ -4631,7 +4702,12 @@ class HumanizerPlugin(Star):
             gap_fn, gap_threshold = gap_context, max(1, threshold)
         else:
             gap_fn, gap_threshold = gap_context_mixed, max(1, threshold)
-        return gap_fn(self._prev_seen.get(umo), now_cn().timestamp(), gap_threshold)
+        try:
+            is_cron = event.get_platform_name() == "cron"
+        except Exception:  # noqa: BLE001
+            is_cron = False
+        ref_ts = self._last_seen.get(umo) if is_cron else self._prev_seen.get(umo)
+        return gap_fn(ref_ts, now_cn().timestamp(), gap_threshold)
 
     def _life_state_text(self) -> tuple[str, str]:
         """生活状态文本 + 行标签（实现下沉 services.life_timeline）。"""
@@ -4695,6 +4771,38 @@ class HumanizerPlugin(Star):
         """LLM 生活时间线日更：每天 00:05（北京时间）预生成当日时间线。"""
         await _life_timeline_svc.life_daily_loop(self, now_fn=now_cn)
 
+    def _recent_examples_for(self, umo: str) -> list[str]:
+        """读取某会话近期已注入过的例句文本（用于跨轮冷却降权，防连续复读）。"""
+        if not umo:
+            return []
+        store = getattr(self, "_recent_injected_examples", None)
+        if not isinstance(store, dict):
+            return []
+        dq = store.get(umo)
+        return list(dq) if dq else []
+
+    def _remember_examples(self, umo: str, items: list[str]) -> None:
+        """记录本轮实际注入的例句文本（单会话最多 12 条 ≈ 4 轮，全局上限 200 会话）。"""
+        if not umo or not items:
+            return
+        store = getattr(self, "_recent_injected_examples", None)
+        if not isinstance(store, dict):
+            store = {}
+            self._recent_injected_examples = store
+        dq = store.get(umo)
+        if dq is None:
+            if len(store) >= 200:
+                try:
+                    store.pop(next(iter(store)))
+                except StopIteration:
+                    pass
+            dq = deque(maxlen=12)
+            store[umo] = dq
+        for text in items:
+            clean = str(text or "").strip()
+            if clean:
+                dq.append(clean)
+
     async def _retrieve_examples(self, event: AstrMessageEvent, profile: dict) -> str:
         """按当前用户消息检索语料池 top-k 片段，渲染为示例段。
 
@@ -4702,8 +4810,12 @@ class HumanizerPlugin(Star):
         主动消息（cron 事件）的 message_str 是整个生成提示词（人设+模板+
         情绪指令），直接当查询会检索到样板文本——改用会话中用户最近的真实
         发言作查询；取不到则跳过检索（v2.2.1 修复查询污染）。
+        纯应答短词（如「嗯嗯」「好的」「哈哈哈」）跳过检索省延迟；
+        非敷衍短句（< 8 字）自动拼上一轮简短上下文提升贴合度；
+        同会话近期注入过的例句自动冷却降权避免连续多轮复读。
         """
         query = getattr(event, "message_str", None) or ""
+        umo_r = getattr(event, "unified_msg_origin", None) or ""
         try:
             is_cron = event.get_platform_name() == "cron"
         except Exception:  # noqa: BLE001
@@ -4711,13 +4823,23 @@ class HumanizerPlugin(Star):
         if is_cron:
             query = ""
             try:
-                umo = getattr(event, "unified_msg_origin", None) or ""
-                if umo:
-                    query, _ = await self._get_last_messages(umo)
+                if umo_r:
+                    query, _ = await self._get_last_messages(umo_r)
             except Exception:  # noqa: BLE001
                 query = ""
         if not query.strip():
             return ""
+        if not is_cron:
+            if is_trivial_filler_query(query):
+                return ""
+            if len(query.strip()) < 8 and umo_r:
+                try:
+                    prev_user, prev_ai = await self._get_last_messages(umo_r)
+                    query = augment_short_query(
+                        query, prev_user=prev_user, prev_ai=prev_ai
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
         kb_name = self._kb_name(profile["name"])
         try:
             kb = await self._ensure_kb(kb_name, profile["name"])
@@ -4767,10 +4889,11 @@ class HumanizerPlugin(Star):
                 self._cfg("retrieval_timeout", 5.0)
             )
             # v3.9.5：检索缓存（TTL-LRU + in-flight 合并）——同查询去重、
-            # 并发共享一次底层调用；key 含 umo/指纹/参数，任何变更自动失效。
-            umo_r = getattr(event, "unified_msg_origin", None) or ""
-            # 查询用完整规范化文本的摘要——前缀截断会让长查询前 64 字相同者
-            # 错误命中同一条缓存（返回与当前消息不匹配的示例段）。
+            # 并发共享一次底层调用；key 含 umo/指纹/参数/冷却签名，变更自动刷新。
+            recent_list = self._recent_examples_for(umo_r)
+            cooldown_sig = (
+                query_digest("|".join(recent_list)) if recent_list else "-"
+            )
             query_key = query_digest(query)
             cache_key = (
                 umo_r,
@@ -4781,23 +4904,40 @@ class HumanizerPlugin(Star):
                 self._configured_rerank_id() or ("kb" if rerank_active else "-"),
                 top_k,
                 candidates,
+                cooldown_sig,
             )
+            selected: list[str] = []
             try:
                 if bool(self._cfg("retrieve_cache_enable", True)):
                     section = await self._retrieve_cache.get_or_create(
                         cache_key,
                         lambda: self._kb_retrieve_section(
-                            kb_name, query, candidates, top_k, rt_timeout
+                            kb_name,
+                            query,
+                            candidates,
+                            top_k,
+                            rt_timeout,
+                            recent_contents=recent_list,
+                            selected_out=selected,
                         ),
                     )
                 else:
                     section = await self._kb_retrieve_section(
-                        kb_name, query, candidates, top_k, rt_timeout
+                        kb_name,
+                        query,
+                        candidates,
+                        top_k,
+                        rt_timeout,
+                        recent_contents=recent_list,
+                        selected_out=selected,
                     )
             except asyncio.TimeoutError:
                 if self._cfg("debug", False):
                     logger.warning(f"[HumanStyle] 检索超时（>{rt_timeout:.0f}s），回退纯风格注入")
                 return ""
+            picked = selected or extract_section_examples(section)
+            if picked:
+                self._remember_examples(umo_r, picked)
             return section
         except Exception as e:  # noqa: BLE001
             if self._cfg("debug", False):
@@ -4851,21 +4991,32 @@ class HumanizerPlugin(Star):
         return await kb_iter_all_documents(kb)
 
     async def _kb_retrieve_section(
-        self, kb_name: str, query: str, candidates: int, top_k: int, rt_timeout: float
+        self,
+        kb_name: str,
+        query: str,
+        candidates: int,
+        top_k: int,
+        rt_timeout: float,
+        *,
+        recent_contents=(),
+        selected_out: list[str] | None = None,
     ) -> str:
         """单次底层检索+渲染（供缓存层包住；失败抛异常由调用方兜底）。
 
-        v4.0 Phase 4：编排下沉 style_core.retrieve.retrieve_section
-        （wait_for 超时/扁平化/渲染语义逐字保留；kb_manager 注入；
-        行为契约迁移至 tests/test_kb_retrieve_section.py）。
+        编排下沉 style_core.retrieve.retrieve_section，启用 MMR 多样性与
+        跨轮例句冷却降权（适当放大候选池，避免连续多轮复读同一批示例）。
         """
+        pool_k = max(int(candidates), min(MAX_RESULTS, int(top_k) * FETCH_MULTIPLIER))
         return await retrieve_section(
             self.context.kb_manager,
             kb_name=kb_name,
             query=query,
-            candidates=candidates,
+            candidates=pool_k,
             top_k=top_k,
             timeout=rt_timeout,
+            diversify=True,
+            recent_contents=recent_contents,
+            selected_out=selected_out,
         )
 
     async def _ensure_kb(self, kb_name: str, style_name: str, force: bool = False):
